@@ -338,6 +338,18 @@ fn stale_or_uncertain_admissions_cannot_write() {
 fn transient_copy() {
     if std::env::var_os("BOX_COPY_PARTICIPANT").is_some() {
         let dir = std::env::current_dir().unwrap();
+        let owner = dir.metadata().unwrap().uid();
+        assert_ne!(owner, 0);
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let uids = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .unwrap();
+        let ids: Vec<u32> = uids
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(ids, [owner; 4]);
         let id = RequestId(dir.to_str().unwrap().into()).job_id();
         execute(&Supervisor::open(&dir, BOOT).unwrap(), id, &dir).unwrap();
         return;
@@ -391,7 +403,12 @@ fn transient_copy() {
                 dst.read_dir()
                     .is_ok_and(|mut entries| entries.next().is_some())
             });
-            assert_eq!(s.status(id).unwrap().phase, Phase::Copying);
+            let running = s.status(id).unwrap();
+            assert_eq!(running.phase, Phase::Copying);
+            assert_eq!(running.intent, i);
+            assert_eq!(running.destination, Some(root(dst).unwrap()));
+            assert_eq!(dst.metadata().unwrap().uid(), uid);
+            println!("worker uid {uid} verified, destination bound while copying");
             assert!(elapsed < Duration::from_secs(3));
             assert!(s.reconcile(id).is_err());
             assert_eq!(
@@ -435,4 +452,74 @@ fn transient_copy() {
             );
         });
     }
+}
+
+#[test]
+fn same_revision_pin_change_cannot_replace_a_reserved_plan() {
+    fixture(|src, dst| {
+        let dir = src.parent().unwrap();
+        let (s, original) = setup(src, Scenario::Normal);
+        let id = original.receipt.job;
+        let (_, launch) = s
+            .start(original.clone(), &|_| Err(io::ErrorKind::TimedOut.into()))
+            .unwrap();
+        assert_eq!(launch, Launch::Unconfirmed);
+        let mut changed = original.manifest.clone().unwrap();
+        let effective = changed.profile.effective().unwrap();
+        changed.profile.overrides.insert(
+            "/".into(),
+            crate::Override {
+                path: None,
+                selection: Some(Selection::Include),
+            },
+        );
+        assert_eq!(changed.profile.effective().unwrap(), effective);
+        let rebound = changed
+            .bind(original.receipt.request.clone(), BOOT)
+            .unwrap();
+        assert_eq!(rebound.profile_revision, original.profile_revision);
+        assert_ne!(rebound.plan_digest, original.plan_digest);
+        assert_eq!(
+            s.start(rebound, &|_| panic!()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(s.status(id).unwrap().intent, original);
+        let cancelled = s.cancel(id).unwrap();
+        assert_eq!(cancelled.phase, Phase::Cancelled);
+        assert_eq!(execute(&s, id, dir).unwrap(), cancelled);
+        assert!(!dst.exists());
+    });
+}
+
+#[test]
+fn completed_copy_survives_lost_ack_and_late_cancel_without_replay() {
+    fixture(|src, dst| {
+        let dir = src.parent().unwrap();
+        let (s, request) = setup(src, Scenario::Normal);
+        let (receipt, launch) = s
+            .start(request.clone(), &|id| {
+                let result = execute(&s, id, dir)?;
+                assert_eq!(result.phase, Phase::LabCopied);
+                assert_eq!(result.outcome, Some(Outcome::Exit(Some(0))));
+                Err(io::ErrorKind::TimedOut.into())
+            })
+            .unwrap();
+        assert_eq!(launch, Launch::Unconfirmed);
+        let reopened = Supervisor::open(dir, BOOT).unwrap();
+        let old = reopened.status(receipt.job).unwrap();
+        assert_eq!(old.intent, request);
+        assert_eq!(old.destination, Some(root(dst).unwrap()));
+        assert_eq!(
+            reopened.start(request, &|_| panic!()).unwrap().1,
+            Launch::Existing
+        );
+        assert_eq!(reopened.cancel(receipt.job).unwrap(), old);
+        fs::rename(dst, dir.join("saved")).unwrap();
+        assert_eq!(execute(&reopened, receipt.job, dir).unwrap(), old);
+        assert!(!dst.exists());
+        assert_eq!(
+            fs::read(dir.join("saved/data")).unwrap(),
+            fs::read(src.join("data")).unwrap()
+        );
+    });
 }

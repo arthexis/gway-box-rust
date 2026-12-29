@@ -91,3 +91,36 @@ submission uses sudo. The worker runs as the ordinary runner UID. A synthetic
 three seconds, a live transfer after return, cancellation or completion,
 unit and cgroup collection and the reopened archived receipt. Sync failure
 uses an injected EIO in the ordinary tests. This is not a power-loss test.
+
+
+### P3a review evidence
+
+A same-revision edit that pins an inherited value changes the bound plan
+even when the effective rules are identical. The original admission remains
+intact. Cancellation before claim prevents destination creation. In the
+opposite ordering, a completed transfer followed by a lost acknowledgement
+returns its archived result on retry. Late cancellation and delivery cannot
+recreate the destination even if its original name becomes available again.
+The receipt describes that past transfer, not current destination health.
+
+The CI participant checks its real, effective, saved and filesystem UIDs
+against the non-root fixture owner. While rsync is active, the controller
+checks the stored destination identity against the actual directory and
+checks its owner. Only the synthetic submission needs existing sudo access.
+The laboratory does not open or diagnose SQLite databases.
+
+### Future restore acceptance
+
+Use the disposable linked-repository cases in
+[Box PR #106](https://github.com/arthexis/gway-box/pull/106) as acceptance
+criteria. This gate is outside P3a. Select a worktree and a Markdown file
+inside an otherwise excluded Codex home. Keep operational history and
+credentials excluded. Include a local commit, staged and unstaged edits,
+and an untracked file. Exercise external Git metadata and an alternate
+object store that supplies a required object.
+
+Make the original tree and its external stores inaccessible before testing
+the restored copy. Check the exact HEAD, object integrity, index, both
+diffs, untracked bytes and the document. The negative control must fail
+restore acceptance when required metadata or alternate objects are omitted,
+even after rsync exits zero. A copied .git pointer alone is insufficient.
