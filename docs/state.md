@@ -10,16 +10,103 @@ and cancellation intent. These public values are data, not proof of
 identity, durable launch, legal transitions or custody. Validate before
 admission. Keep private paths and identifiers out of logs.
 
-After proving worker loss, the pure decision covers all nine phases.
+After proving worker loss, the pure decision covers all ten phases.
 
 | Phase | Same boot without cancellation | Changed boot or cancellation |
 | --- | --- | --- |
 | Admitted, Inspecting | RecheckReadOnly | Reconcile |
 | Preparing, Copying, Closing, Uncertain | Reconcile | Reconcile |
-| Closed, Failed, Cancelled | ReturnResult | ReturnResult |
+| Simulated, Closed, Failed, Cancelled | ReturnResult | ReturnResult |
 
 ReturnResult preserves failure or cancellation too. No decision permits a
 write. Tests cover both boot values and both flag values independently.
+
+## P1b simulation
+
+The existing administrator supplies a pinned intent. Derive the local
+job ID from the first 16 bytes of SHA-256 of the exact request ID. The
+ID is a lookup key, never a credential. Compare the full request and plan
+on retry, retaining the original admission boot. The systemd adapter
+reads the local boot ID. The caller must provide a stable, private local
+directory with trusted contents and ancestors. The fixed adapter expects
+root-owned /var/lib/gway-box-rust/simulation and /usr/libexec/gway-box.
+Neither is installed here.
+
+Under a short directory lock, write .pending, sync, rename to active.json
+and sync the directory. Submit once outside the lock. Queued, Unconfirmed
+and Existing describe the launch response only. On loss or timeout, query
+the same ID. No retries submit another service. Never delete the private
+directory or its records to clear an error. This simulation assumes intact
+storage and does not protect against outside edits or removal.
+
+The worker claims Admitted once by recording Inspecting and taking a
+separate exclusive file lock. No manager calls occur under either lock.
+Cancellation by ID fences a pending worker immediately or records a flag
+for the running worker to consume before it finishes. There is no PID
+signalling. The fixture can only finish as Simulated or Cancelled. Neither
+means a medium exists. Archive terminal active.json by rename to the job
+ID and sync again. A crash before archive leaves a terminal record that
+a later admission can archive. Unit collection does not remove history.
+
+Explicit reconcile refuses a held worker lock. For a missing read-only
+simulation on the same boot it fences late delivery as Failed or Cancelled,
+without restarting it. A changed boot or possible mutation leaves Uncertain
+and blocks new work pending manual review. There is no automated override.
+The launcher does not query systemd or infer success from service exit.
+
+Tests use real temporary files, concurrent callers, a child process exit
+and a fake manager. The command test inspects arguments without starting
+a service. Effective cgroup independence and collection still require a
+separate authorized systemd laboratory before integration.
+
+## P1b recovery evidence
+
+A cancellation can finish before a positive queue acknowledgement. The
+receipt still identifies the cancelled job. A late delivery cannot claim
+a newer job. A retry across boots retains the original boot and checks
+device, profile revision, plan digest and both fingerprints. A separate
+process can request cancellation while worker custody prevents takeover.
+
+The interrupted archive fixture starts with a complete terminal active
+record and a partial private temporary file. A subsequent admission must
+archive the old result first. This tests a filesystem layout after a cut,
+without simulating a real power loss.
+
+### Directory durability and regression coverage
+
+In a separate Linux fault test a fake manager returned immediately. A
+test-only linker wrapper returned EIO from directory fsync after rename
+and on subsequent sync attempts. Reopening the same store gave these
+observations in the first P1b implementation.
+
+| Failed directory sync | Initial result | Reopened status and retry |
+| --- | --- | --- |
+| Admission | start returned EIO, zero manager calls | Admitted and Existing |
+| Cancellation before archival | cancel returned EIO | Cancelled and Existing |
+
+Rename makes the new name visible before durability is confirmed. Reads
+and duplicate returns did not re-establish that boundary. Keep the job
+fenced and surface uncertainty or an error until persistence is established.
+Never submit again to repair a missing acknowledgement. A failure syncing
+the archive rename is distinct when terminal active state was already synced.
+
+The supervisor now syncs the locked directory before every transaction,
+including status, duplicate lookup, cancellation and worker claim. The
+payload file was synced before rename. The additional directory barrier
+confirms the currently visible names under the same lock. If it fails, the
+operation returns the I/O error before reading, changing state or queueing.
+A later successful barrier allows the visible record to be read. Admitted
+still says nothing about submission. A duplicate never queues a worker.
+Use explicit reconciliation for an abandoned reservation.
+
+The Linux test compiles a test-only C shim and injects persistent EIO in
+a child after the selected file and directory sync boundaries. It covers
+admission, cancellation, archival, worker claim, completion and reconciliation.
+A separate process without the fault checks recovery. The extra sync costs
+one directory barrier per supervisor transaction, never one per payload
+file. This assumes a functioning local filesystem with intact, previously
+synced file contents. It does not prove power-loss survival, repair lost
+writes or establish storage health after a real device failure.
 
 ## Planned sequence
 
@@ -35,7 +122,7 @@ sequenceDiagram
     alt New job
         L->>S: Start transient service
         S->>W: Execute fixed worker with job ID
-        S-->>L: Exec acknowledgement or ambiguity
+        S-->>L: Queue acknowledgement or ambiguity
     else Duplicate
         D-->>L: Existing job or mismatched request error
     end

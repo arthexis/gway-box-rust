@@ -1,10 +1,9 @@
 # One administrative request, one locally supervised job
 
-This is the implementation target. P0 provides types and a pure decision
-after worker loss. The following operations are future work.
-
-P0 has no storage backend. See [state and recovery flows](state.md) for
-the distinction between the pure decision and the future service protocol.
+P1b implements a local supervisor with an inert worker. The systemd
+adapter is a library entry point for future integration with an authorized
+Remote handler. There is no public launch command or deployment. See
+[state and recovery flows](state.md) for the simulation boundary.
 
 ## Handoff
 
@@ -23,26 +22,29 @@ bootstrap, approval protocol, scheduler, timer or enable switch is needed.
    hex job ID. The intended systemd-run argument vector is equivalent to
 
    ```text
-   systemd-run --system --unit=gway-box-<hex>.service --slice=system.slice
+   systemd-run --system --no-block --unit=gway-box-sim-<hex>.service --slice=system.slice
      --service-type=exec --collect --property=Restart=no
-     --property=KillMode=control-group /usr/libexec/gway-box worker <hex>
+     --property=KillMode=control-group -- /usr/libexec/gway-box simulate-worker <hex>
    ```
 
    Use a fixed executable and separate arguments. No shell, scope, --wait,
    forwarded credentials, inherited pipes, dependency on the Remote unit,
-   or --no-block success assumption. Wait for exec acknowledgement only.
+   or inherited Remote limits. The five-second timeout covers only the
+   manager client. Queued means the manager accepted submission. Exec and
+   worker completion may still fail.
    The worker acquires exclusive ownership before any operation. Never wait
    for that acquisition while holding the launcher lock.
 3. Return request ID, job ID and launch status immediately and end the
    Remote call. An ambiguous manager response leaves an admitted job to
    reconcile by ID. Never spawn another worker on transport retry.
-   Acknowledgement covers launch only. Query the same record if the
+   Acknowledgement covers queueing only. Query the same record if the
    response was lost or the unit already disappeared.
 
-Restart=no prevents an unconditional replay. Explicit recovery may start a
-new invocation of the same job only at a proven read-only boundary. On
-manager timeout, return the correlation and unresolved launch status promptly.
-A fresh boot needs explicit reconciliation of unfinished jobs.
+Restart=no prevents an unconditional replay. P1b never resubmits a
+reserved job. Explicit reconciliation can fence a queued worker before it
+claims custody, even if the manager later acknowledges the launch. A future
+restart needs a proven read-only boundary. A host reboot requires explicit
+reconciliation of unfinished jobs. The transient unit alone cannot resume them.
 
 Remote's execution timeout, CPU quota and memory budget end with the launcher.
 Do not propagate them to the job. Honor actual admission restrictions and
@@ -50,17 +52,24 @@ explicit cancellation. Use one streaming writer with bounded buffers. Measure
 host contention before tuning Nice or IOWeight. Keep normal system-wide
 resource protections. Progress and stall detection belong to Box.
 
+The command test inspects the submission arguments only. Before integration,
+hold a fixture worker open, inspect the service and ancestor cgroups, stop
+the submitting client and Remote, and verify continued worker progress.
+Check memory, CPU and runtime limits on the effective hierarchy. Observe
+active, failed and collected units and read the same receipt after collection.
+The client timeout does not bound directory lock waits or filesystem I/O.
+
 ## Minimal durable state
 
-Keep one private record per request under /var/lib/gway-box with job identity,
+Keep one private record per request with job identity,
 phase, cancellation flag and terminal outcome. Store a worker invocation ID
 when available. Publish complete replacements with file sync, atomic rename
 and directory sync under the same node lock. Keep records outside unit
 lifetime and outside the backup payload. Remote retains its own receipt.
-A read-only status lookup by job ID combines the record with manager state.
+Status returns the last recorded state by ID. It cannot prove liveness.
 Never infer success from a missing PID, absent unit or a card marker alone.
 
-Cancellation via the same administrative path records intent under lock,
+Future media cancellation via the same administrative path records intent under lock,
 then signals only the matching worker invocation. The worker stops child
 processes, restores paused writers, flushes and unmounts owned filesystems,
 then records cancellation if cleanup is certain. Recheck cancellation at
@@ -74,7 +83,7 @@ Collection of inactive units must leave the record available.
 | Same boot, admitted or inspecting | Explicit recovery of the same job may repeat read-only checks after cancellation, identity and authorization checks |
 | Preparing, copying, closing or uncertain | Manual reconciliation only, preserve custody and block any new write |
 | Host boot changed | Transient unit is gone. Reconcile unfinished jobs explicitly. No boot-time worker |
-| Durable closed, failed or cancelled | Return existing result. Retry receipt delivery only |
+| Durable simulated, closed, failed or cancelled | Return existing result. Retry receipt delivery only |
 
 Persist preparing **before** first possible mutation, including formatting.
 Missing or malformed state is not permission to write. Resolve ambiguous
