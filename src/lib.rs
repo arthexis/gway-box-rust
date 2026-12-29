@@ -57,6 +57,8 @@ pub enum Phase {
     LabPublished,
     #[cfg(test)]
     LabImageClosed,
+    #[cfg(test)]
+    LabMediaClosed,
     Failed,
     Cancelled,
     Uncertain,

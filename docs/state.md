@@ -285,3 +285,31 @@ stage without claiming closure. A future worker must connect authorized
 cooperative cancellation and partial closure to the supervisor's receipt
 and reconciliation. An interrupted call does not establish how much of a
 real operation took effect.
+
+## P4d supervised media closure fixture
+
+The fixture entrypoint claims an already admitted job and checks the
+digest binding the target fingerprint, attachment and mount IDs. It
+commits Closing before calling the adapter. The writer stays held through
+sync and unmount. A fresh confirmation runs in the terminal update
+transaction. The existing archive stores LabMediaClosed and the bound
+target with the ordered evidence. A recorded cancellation suppresses
+that result. Cleanup already in progress can finish after cancellation.
+A failed operation stops the sequence and records its stage. An
+interrupted worker leaves Closing for reconciliation. Duplicate delivery
+returns the terminal receipt or fails without repeating a partial close.
+
+The Linux fixture operates on two tmpfs mounts it creates inside a
+private mount namespace. It checks mount IDs and device numbers from
+mountinfo and uses kernel syncfs and normal unmount. A held descriptor
+exercises EBUSY. The private namespace serializes mount topology changes
+and excludes unrelated processes from the fixture. A production adapter
+must establish custody and observe other users and mounts across the
+actual environment. The fixture's namespace and tmpfs identities do not
+establish physical hardware identity. Loop-backed storage, hardware flush
+and physical acceptance still require dedicated evidence.
+
+Both native CI jobs require the kernel fixture. For local reproduction
+run the ignored `copy_lab::media_close::linux::kernel_sync_and_unmount`
+case in a new private mount namespace, with BOX_TEST_PARENT_MNT set to
+the original namespace inode from `stat -Lc %i /proc/self/ns/mnt`.

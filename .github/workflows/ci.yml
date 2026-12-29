@@ -87,3 +87,15 @@ jobs:
             "$harness" --ignored --exact supervisor::tests::audit_operating_group --nocapture |
             tee "$RUNNER_TEMP/audit-test.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/audit-test.log"
+      - name: Verify supervised sync and unmount in a private namespace
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          harness=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -er 'select(.executable != null) | .executable')
+          parent=$(stat -Lc %i /proc/self/ns/mnt)
+          sudo -n env BOX_TEST_PARENT_MNT="$parent" unshare --mount --propagation private \
+            "$harness" --ignored --exact copy_lab::media_close::linux::kernel_sync_and_unmount |
+            tee "$RUNNER_TEMP/media-close.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/media-close.log"

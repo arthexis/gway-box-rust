@@ -1,12 +1,16 @@
 //! Adapter contract for closing a synthetic two-volume medium.
+mod linux;
+mod supervised;
+
 use crate::MediaFingerprint;
+use serde::{Deserialize, Serialize};
 use std::io;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Mount(u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Volume {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Volume {
     Firmware,
     Root,
 }
@@ -20,7 +24,7 @@ impl Volume {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Target {
     medium: MediaFingerprint,
     attachment: u64,
@@ -44,8 +48,8 @@ trait Adapter {
     fn unmount(&mut self, target: &Target, volume: Volume) -> io::Result<()>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Stage {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Stage {
     Inspect,
     Sync(Volume),
     Unmount(Volume),
@@ -73,11 +77,15 @@ impl Stage {
 
 /// Evidence for the caller's existing terminal receipt, scoped to this
 /// observed attachment and the two mounts in the admitted plan.
-#[derive(Debug, Eq, PartialEq)]
-struct Closed(Target);
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Closed(Target, [Stage; 6]);
 
 fn close(adapter: &mut impl Adapter, target: &Target) -> Result<Closed, Failure> {
-    use Volume::{Firmware, Root};
+    perform(adapter, target)?;
+    confirm(adapter, target)
+}
+
+fn perform(adapter: &mut impl Adapter, target: &Target) -> Result<(), Failure> {
     let initial = Stage::Inspect.run(adapter.observe())?;
     if initial.medium != target.medium
         || initial.attachment != target.attachment
@@ -95,6 +103,10 @@ fn close(adapter: &mut impl Adapter, target: &Target) -> Result<Closed, Failure>
         Stage::Unmount(volume).run(adapter.unmount(target, volume))?;
     }
 
+    Ok(())
+}
+
+fn confirm(adapter: &mut impl Adapter, target: &Target) -> Result<Closed, Failure> {
     let final_state = Stage::Confirm.run(adapter.observe())?;
     if final_state.medium != target.medium
         || final_state.attachment != target.attachment
@@ -103,7 +115,7 @@ fn close(adapter: &mut impl Adapter, target: &Target) -> Result<Closed, Failure>
     {
         return Err(Stage::Confirm.reject());
     }
-    Ok(Closed(target.clone()))
+    Ok(Closed(target.clone(), ORDER))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,7 +236,7 @@ const ORDER: [Stage; 6] = [
 #[test]
 fn exact_attachment_requires_ordered_sync_unmount_and_confirmation() {
     let mut fixture = Fixture::new(&TARGET, Fault::None);
-    assert_eq!(close(&mut fixture, &TARGET).unwrap(), Closed(TARGET));
+    assert_eq!(close(&mut fixture, &TARGET).unwrap(), Closed(TARGET, ORDER));
     assert_eq!(fixture.calls, ORDER);
 }
 
