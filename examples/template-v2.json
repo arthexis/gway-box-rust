@@ -1,0 +1,8 @@
+{
+  "version": "2",
+  "rules": {
+    "notes": {"path": "/example/all-notes", "selection": "Include", "required": false},
+    "drafts": {"path": "/example/drafts", "selection": "Include", "required": false},
+    "data": {"path": "/example/new-data", "selection": "Include", "required": true}
+  }
+}

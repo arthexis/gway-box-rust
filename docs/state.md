@@ -3,7 +3,7 @@
 ## P0 in memory
 
 A Profile holds a device, revision, base template, overrides and local
-rules. An absent override field inherits. P0 does not merge or validate.
+rules. An absent override field inherits. See [P1a profile review](profiles.md) for merge and validation.
 Receipt pairs RequestId with JobId. Intent adds device, profile revision,
 plan digest, source and target fingerprints and boot ID. Job adds phase
 and cancellation intent. These public values are data, not proof of

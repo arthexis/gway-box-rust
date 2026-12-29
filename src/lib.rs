@@ -1,43 +1,6 @@
 //! In-memory contracts only. No authority, storage, service or media access.
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Selection {
-    Include,
-    Exclude,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Rule {
-    pub path: PathBuf,
-    pub selection: Selection,
-    pub required: bool,
-}
-
-/// Keys are stable resource IDs. The full previous template is the merge base.
-pub struct Template {
-    pub version: String,
-    pub rules: BTreeMap<String, Rule>,
-}
-
-/// Missing fields inherit. Explicit decisions survive equality with the default.
-#[derive(Default)]
-pub struct Override {
-    pub path: Option<PathBuf>,
-    pub selection: Option<Selection>,
-}
-
-pub struct Profile {
-    pub device: DeviceId,
-    pub revision: u64,
-    pub base: Template,
-    pub overrides: BTreeMap<String, Override>,
-    pub local: BTreeMap<String, Rule>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeviceId(pub String);
+pub mod profile;
+pub use profile::{DeviceId, Override, Profile, Rule, Selection, Template};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestId(pub String);
