@@ -1,7 +1,7 @@
 """Bounded policy trials with real IO and CPU contention in a disposable VM."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -10,6 +10,9 @@ from pathlib import Path
 import random
 import re
 import resource
+import select
+import subprocess
+import uuid
 import sys
 import tempfile
 import threading
@@ -18,6 +21,7 @@ from collections import Counter
 
 from image_layout import compose, identity, run
 from loop_close import attached_image, wait_partitions
+from pressure_coordinated import Sampler, cgroups
 from pressure_load import Coverage, Load, direct_write, write_budget
 from pressure_campaign import CONTROL, POLICIES, REPETITIONS, summarize, trial_order, validate_row
 
@@ -182,7 +186,52 @@ def verify_epoch(writer, expected):
     writer.truncate()
 
 
-def trial(box, devices, sequence, source, destination, expected, payload, policy, seconds, load=None):
+@contextmanager
+def writer_scope(stress, load, seconds, pause):
+    unit = f"box-pressure-writer-{uuid.uuid4().hex}.scope"
+    command = ["systemd-run", "--quiet", "--scope", "--collect", f"--unit={unit}",
+               sys.executable, "-B", "-I", str(Path(__file__).with_name("pressure_load.py")),
+               str(stress), *map(str, (load.writers, load.mib_per_second, seconds, *pause))]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            if not select.select([process.stdout], [], [], 10)[0]:
+                raise RuntimeError("competing writer scope did not start")
+            path = json.loads(process.stdout.readline())["cgroup"]
+            if Path(path).name != unit:
+                raise RuntimeError("writer did not enter its expected scope")
+            yield process, path
+        finally:
+            if process.poll() is None:
+                subprocess.run(["systemctl", "stop", unit], check=False, timeout=10)
+                if process.poll() is None:
+                    process.kill()
+
+
+@contextmanager
+def probe_unit():
+    unit = f"box-pressure-probe-{uuid.uuid4().hex}.service"
+    run("systemd-run", "--quiet", "--collect", f"--unit={unit}", "/usr/bin/sleep", "180")
+    try:
+        yield unit
+    finally:
+        run("systemctl", "stop", unit)
+
+
+def emit_report(report):
+    begin = time.monotonic_ns()
+    cpu = time.thread_time_ns()
+    output = json.dumps(report, sort_keys=True)
+    encode_ns = time.monotonic_ns() - begin
+    emit_start = time.monotonic_ns()
+    print(output, flush=True)
+    print(json.dumps({"emission": {"encoding_wall_ns": encode_ns,
+                                  "encode_and_emit_cpu_ns": time.thread_time_ns() - cpu,
+                                  "flush_wall_ns": time.monotonic_ns() - emit_start,
+                                  "report_bytes": len(output.encode()) + 1}}), file=sys.stderr, flush=True)
+
+
+def trial(box, devices, sequence, source, destination, expected, payload, policy, seconds, load=None,
+          coordinated=False, measure=False, units=(), pause=(5, 9)):
     target = destination / "output"
     stress = destination / "stress"
     probe = destination / "probe"
@@ -197,6 +246,9 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
     observations = {str(n): Counter() for n in (50, 70, 75)}
     peaks = {}
     calibration = Coverage() if load else None
+    pause_start = pause_end = None
+    writer_pause = []
+    sampler = None
     copied = offset = epochs = paused = windows = 0
     telemetry_wall = telemetry_window = covered_window = verification = 0.0
     sampled = 0
@@ -205,9 +257,16 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
     starts = threading.Event()
     stop = threading.Event()
     cpu = min(os.sched_getaffinity(0))
-    with ThreadPoolExecutor(max_workers=2 + (load.writers if load else 1)) as pool:
+    scope = writer_scope(stress, load, seconds, pause) if coordinated else nullcontext()
+    with scope as competitor, ThreadPoolExecutor(max_workers=2 + (load.writers if load else 1)) as pool:
+        groups = cgroups(units, competitor[1]) if coordinated else {}
+        if measure:
+            sampler = Sampler(devices, groups)
         cpu_worker = pool.submit(cpu_load, starts, stop, payload, cpu, deadline)
-        if load:
+        if coordinated:
+            # The scope owns the competing writes; the Box pool only runs the CPU and latency probes.
+            pass
+        elif load:
             writers = [pool.submit(direct_write, starts, stop, stress, payload, deadline, load, index, seconds)
                        for index in range(load.writers)]
         else:
@@ -221,6 +280,14 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                 stop_at = start + (seconds or MAX_SECONDS)
                 deadline[0] = start + (seconds or LOAD_SECONDS)
                 telemetry_cpu = child_cpu_seconds()
+                if sampler:
+                    sampler.start(start, (("copy_before", pause[0]), ("pause", pause[1]),
+                                          ("copy_after", seconds)))
+                if coordinated:
+                    competing_process = competitor[0]
+                    competing_process.stdin.write(f"{start}\n")
+                    competing_process.stdin.flush()
+                    competing_process.stdin.close()
                 starts.set()
                 while (seconds or copied < PAYLOAD_BYTES) and time.monotonic() < stop_at:
                     sample_start = time.monotonic()
@@ -230,6 +297,8 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                         telemetry_wall += time.monotonic() - sample_start
                         telemetry_window += observed
                         if time.monotonic() >= stop_at:
+                            if sampler:
+                                sampler.tick(time.monotonic())
                             break
                         sampled += 1
                         if (all(row["iowait_pct"] is not None for row in observation["logical_cpus"])
@@ -249,6 +318,21 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                         if time.monotonic() >= stop_at:
                             break
                         budget = 8
+                    now = time.monotonic()
+                    if coordinated:
+                        holding = start + pause[0] <= now < start + pause[1]
+                        if holding and pause_start is None:
+                            pause_start = now
+                            if sampler:
+                                sampler.mark(now, "pause")
+                        if not holding and pause_start is not None and pause_end is None:
+                            pause_end = now
+                            if sampler:
+                                sampler.mark(now, "copy_after")
+                        if holding:
+                            budget = 0
+                    if sampler:
+                        sampler.tick(now)
                     windows += 1
                     paused += int(budget == 0)
                     data = reader.read(budget * CHUNK) if budget else b""
@@ -274,7 +358,16 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                 starts.set()
         cpu_cycles, cpu_coverage = cpu_worker.result()
         if load:
-            totals = [worker.result() for worker in writers]
+            if coordinated:
+                competing_process.wait(timeout=10)
+                if competing_process.returncode:
+                    raise RuntimeError("competing writer scope failed")
+                evidence = json.loads(competing_process.stdout.readline())
+                totals = evidence["totals"]
+                writer_pause = [bool(stamp and pause_start and pause_end and pause_start <= stamp < pause_end)
+                                for stamp in evidence["pause_hits"]]
+            else:
+                totals = [worker.result() for worker in writers]
             block_writes = sum(count for count, _, _ in totals)
             assert block_writes <= load.writers * write_budget(load, seconds, len(payload))
             spans = [(start, end) for count, start, end in totals if count]
@@ -320,10 +413,42 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
         )
         row["load"] = {"writers": load.writers, "cap_mib_per_s": load.mib_per_second,
                        "per_writer_writes": [count for count, _, _ in totals]}
+    if coordinated:
+        row["coordinated"] = {"enabled": measure, "writers_during_pause": writer_pause,
+                              "measurement": sampler.report() if sampler else None}
     return row
 
 
-def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrate):
+def coordinated_pairs(box, devices, sequence, source, target, digest, payload, units):
+    groups = cgroups(units)
+    sampler = Sampler(devices, groups)
+    baseline_start = time.monotonic()
+    sampler.start(baseline_start, (("baseline", 30),))
+    for index in range(30):
+        time.sleep(max(0, baseline_start + index + 0.5 - time.monotonic()))
+        sampler.tick(time.monotonic())
+    baseline = sampler.report()
+    pairs = []
+    for i, load in enumerate((Load(1, 32), Load(12, 64))):
+        pair = []
+        for enabled in ((False, True) if i == 0 else (True, False)):
+            pair.append(trial(box, devices, sequence, source, target, digest, payload,
+                              "reference", 15, load, coordinated=True, measure=enabled, units=units))
+        pairs.append(pair)
+    copy_valid = all(row["valid"] and all(row["coordinated"]["writers_during_pause"])
+                     for pair in pairs for row in pair)
+    measured = [row["coordinated"]["measurement"] for pair in pairs for row in pair
+                if row["coordinated"]["enabled"]]
+    emit_report({"baseline": baseline, "pairs": pairs, "copy_load_valid": copy_valid,
+                 "core_telemetry_qualified": baseline["core_qualified"] and
+                 all(row["core_qualified"] for row in measured),
+                 "full_telemetry_qualified": baseline["full_qualified"] and
+                 all(row["full_qualified"] for row in measured)})
+    if not copy_valid:
+        raise RuntimeError("incomplete fixture or writer inactive during a controlled copy pause")
+
+
+def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrate, coordinated=False, units=()):
     expected_image = identity(image)
     node = run("losetup", "--find", "--show", "--partscan", image).decode().strip()
     if not re.fullmatch(r"/dev/loop[0-9]+", node):
@@ -348,6 +473,10 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrat
                 file.flush()
                 os.fdatasync(file.fileno())
             expected = hashlib.sha256(payload).hexdigest()
+            if coordinated:
+                coordinated_pairs(box, devices, sequence, source, target_mount, expected,
+                                  payload[:128*1024], units)
+                return
             if calibrate:
                 for writers in (1, 12):
                     for cap in (16, 32, 64):
@@ -391,6 +520,18 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrat
                     if not all(row["load"]["per_writer_writes"]) or row["calibration"]["complete_window_s"] <= 0:
                         raise RuntimeError("calibration smoke did not exercise its writers and telemetry")
                     print(json.dumps({"calibration_smoke": row}, sort_keys=True), flush=True)
+                with probe_unit() as unit:
+                    row = trial(box, devices, sequence, source, target_mount, expected,
+                                payload[:128*1024], "reference", 8, Load(1, 16),
+                                coordinated=True, measure=True, units=(unit,), pause=(2, 5))
+                require_reference(row)
+                result = row["coordinated"]
+                measurement = result["measurement"]
+                if (not all(result["writers_during_pause"]) or not measurement["core_qualified"]
+                        or set(measurement["cgroups"]) != {"box", "competitor", unit}
+                        or len({tuple(group["identity"]) for group in measurement["cgroups"].values()}) != 3):
+                    raise RuntimeError(f"coordinated smoke incomplete: {result}")
+                emit_report({"coordinated_smoke": row})
             if seconds:
                 summary = summarize(all_results)
                 print(json.dumps({"summary": summary}, sort_keys=True), flush=True)
@@ -418,7 +559,11 @@ def main():
     mode.add_argument("--timed-smoke", action="store_true",
                       help="also check repeated epochs in one short fixed-duration trial")
     mode.add_argument("--calibrate", action="store_true", help="bounded block-pressure calibration only")
+    mode.add_argument("--coordinated", action="store_true")
+    parser.add_argument("--observe-service", action="append", default=[], metavar="UNIT")
     args = parser.parse_args()
+    if args.observe_service and not args.coordinated:
+        parser.error("--observe-service requires --coordinated")
     if os.geteuid() != 0 or int(os.environ["BOX_TEST_PARENT_MNT"]) == os.stat("/proc/self/ns/mnt").st_ino:
         raise RuntimeError("run only in a disposable private mount namespace")
     box = args.box.resolve(strict=True)
@@ -426,7 +571,8 @@ def main():
         directory = Path(scratch).resolve()
         compose(directory)
         benchmark(box, directory / "candidate.img", directory, args.seconds,
-                  REPETITIONS if args.seconds else 1, args.timed_smoke, args.calibrate)
+                  REPETITIONS if args.seconds else 1, args.timed_smoke, args.calibrate,
+                  args.coordinated, args.observe_service)
 
 
 if __name__ == "__main__":

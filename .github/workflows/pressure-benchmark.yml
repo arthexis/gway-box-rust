@@ -5,7 +5,7 @@ on:
       mode:
         description: Replicated campaign or bounded block calibration
         type: choice
-        options: [campaign, calibration]
+        options: [campaign, calibration, coordinated]
         default: campaign
         required: true
       seconds:
@@ -52,6 +52,7 @@ jobs:
           case "$BOX_BENCH_MODE" in
             campaign) args=(--seconds "$BOX_BENCH_SECONDS") ;;
             calibration) args=(--calibrate) ;;
+            coordinated) args=(--coordinated) ;;
             *) exit 2 ;;
           esac
           sudo -n env BOX_TEST_PARENT_MNT="$parent" \
