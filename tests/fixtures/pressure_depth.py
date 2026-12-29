@@ -8,6 +8,7 @@ from pathlib import Path
 ORDER = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
 ENABLED_FIRST = ((False, True, False, True), (False, False, True, True),
                  (True, False, True, False), (True, True, False, False))
+IN_FLIGHT_INDEX = 8
 SETTINGS = ((1, "steady"), (1, "burst"), (12, "steady"), (12, "burst"))
 
 
@@ -57,11 +58,16 @@ class PausePressure:
             self.gaps += 1
             self.streak_start.clear()
             return
-        busy_ms, weighted_ms = (row[i] - old[i] for i in (9, 10))
-        if min(busy_ms, weighted_ms) < 0:
+        # Reads, writes, timing, and optional discard/flush fields are cumulative.
+        # The in-flight count is a gauge and can legitimately fall.
+        if len(row) != len(old) or any(
+            current < prior for index, (prior, current) in enumerate(zip(old, row))
+            if index != IN_FLIGHT_INDEX
+        ):
             self.gaps += 1
             self.streak_start.clear()
             return
+        busy_ms, weighted_ms = (row[i] - old[i] for i in (9, 10))
         self.count += 1
         self.data_s += lower
         busy_lower = busy_ms / (wall * 10)
@@ -69,7 +75,7 @@ class PausePressure:
         queue_upper = weighted_ms / (lower * 1000)
         self.peak_busy = max(self.peak_busy, busy_lower)
         self.peak_queue = max(self.peak_queue, queue_lower)
-        hits = {"busy_without_queue": busy_lower > 95 and queue_upper <= 8 and row[8] <= 8,
+        hits = {"busy_without_queue": busy_lower > 95 and queue_upper <= 8 and row[IN_FLIGHT_INDEX] <= 8,
                 "queue": queue_lower > 8}
         for regime, hit in hits.items():
             if hit:

@@ -109,7 +109,8 @@ class Disk:
 
 
 def diskstats(text):
-    return {f"{row[0]}:{row[1]}": tuple(map(int, row[3:14]))
+    # Keep the original 11 fields plus optional discard and flush counters.
+    return {f"{row[0]}:{row[1]}": tuple(map(int, row[3:20]))
             for row in map(str.split, text.splitlines()) if len(row) >= 14}
 
 

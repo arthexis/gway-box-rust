@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from pressure_coordinated import diskstats
 from pressure_depth import PausePressure, SETTINGS, balanced_trials
 from pressure_load import burst_wait
 
@@ -46,8 +47,58 @@ class DepthTest(unittest.TestCase):
             tracker.record(i / 10, i / 10 + 0.0001, row(i, in_flight=12))
         self.assertFalse(any(tracker.report(0, 3)["qualified"].values()))
 
-    def test_identity_loss_gap_reset_and_boundary_break_streak(self):
-        for cut in ("identity", "gap", "reset", "boundary"):
+    def test_each_accumulated_counter_reset_breaks_contiguous_samples(self):
+        names = ("read_ios", "read_merges", "read_sectors", "read_ms",
+                 "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight",
+                 "busy_ms", "weighted_ms", "discard_ios", "discard_merges",
+                 "discard_sectors", "discard_ms", "flush_ios", "flush_ms")
+        for index, name in enumerate(names):
+            if name == "in_flight":
+                continue
+            with self.subTest(counter=name):
+                tracker = PausePressure(self.disk)
+                for tick in range(30):
+                    stats = [tick * 1000] * len(names)
+                    stats[8] = 1
+                    if tick >= 15:
+                        stats[index] -= 2000
+                    tracker.record(tick / 10, tick / 10 + 0.0001, tuple(stats))
+                result = tracker.report(0, 3)
+                self.assertEqual(result["gaps"], 1)
+                self.assertEqual(result["sample_count"], 28)
+                self.assertTrue(result["coverage_qualified"])
+                self.assertLess(result["longest_s"]["queue"], 2)
+                self.assertFalse(result["qualified"]["queue"])
+
+    def test_in_flight_gauge_can_fall_without_breaking_a_streak(self):
+        tracker = PausePressure(self.disk)
+        for tick in range(30):
+            stats = row(tick, weighted=1000, in_flight=12 if tick < 15 else 1)
+            tracker.record(tick / 10, tick / 10 + 0.0001, stats)
+        result = tracker.report(0, 3)
+        self.assertEqual(result["gaps"], 0)
+        self.assertTrue(result["qualified"]["queue"])
+
+    def test_optional_diskstats_shape_change_cuts_the_streak(self):
+        tracker = PausePressure(self.disk)
+        for tick in range(30):
+            stats = row(tick, weighted=1000)
+            if tick < 15:
+                stats += (tick,) * 6
+            tracker.record(tick / 10, tick / 10 + 0.0001, stats)
+        result = tracker.report(0, 3)
+        self.assertEqual(result["gaps"], 1)
+        self.assertTrue(result["coverage_qualified"])
+        self.assertFalse(result["qualified"]["queue"])
+
+    def test_diskstats_retains_optional_counters(self):
+        rows = diskstats("7 0 loop0 " + " ".join(map(str, range(17))) + "\n"
+                         + "7 1 loop0p1 " + " ".join(map(str, range(11))))
+        self.assertEqual(rows["7:0"], tuple(range(17)))
+        self.assertEqual(rows["7:1"], tuple(range(11)))
+
+    def test_identity_loss_gap_and_boundary_break_streak(self):
+        for cut in ("identity", "gap", "boundary"):
             with self.subTest(cut=cut):
                 tracker = PausePressure(self.disk)
                 for i in range(15):
@@ -56,8 +107,6 @@ class DepthTest(unittest.TestCase):
                     self.disk.valid = lambda: False
                     with patch("pressure_depth.time.monotonic", side_effect=(1.5, 1.5001)):
                         tracker.observe(True)
-                if cut == "reset":
-                    tracker.record(1.5, 1.5001, row(0, weighted=1000))
                 if cut == "boundary":
                     tracker.observe(False)
                 for i in range(17, 32):
