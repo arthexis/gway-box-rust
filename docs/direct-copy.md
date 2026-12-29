@@ -185,3 +185,30 @@ Removing that link restores a successful check without republishing.
 Destination identity here is the pair of device and inode numbers under
 quiescent custody. This does not establish permanent media identity or
 protect against concurrent path changes or inode reuse.
+
+### P4a · Partition layout and image references
+
+Run `python3 -I tests/fixtures/image_layout.py` with util-linux `sfdisk`
+and `blkid`, mtools and e2fsprogs. The test composes an 81 MiB regular
+file in a private temporary directory. Its DOS partition table uses 512-byte
+sectors, a 64 MiB FAT32 firmware partition aligned at 1 MiB and a 16 MiB
+ext4 root partition. The sizes and disk signature are fixed fixture values.
+Production sizes and unique disk signatures require separate decisions.
+
+Generate `cmdline.txt` and `/etc/fstab` using the DOS disk signature
+and partition numbers. Place the firmware configuration on FAT32 and
+the mount table on ext4. After composition and file sync, read the
+partition table and both filesystems back from the assembled image. Check
+filesystem signatures and both references, then sync the enclosing
+directory before returning the in-memory fixture result. Normal writes
+use exclusive image creation. Test controls cover occupied paths, a
+different inode, truncation, signature changes, stale references and
+injected file or directory sync failure. Reading both slices back is a
+test-only expense.
+
+All operations use regular files in the fixture. The identity check
+uses device, inode and size within the private directory. Future media
+work requires stable hardware identity, mount topology and replacement
+checks, filesystem flush, clean unmount and a durable supervisor receipt.
+The fixture contains synthetic configuration files only. Physical boot
+and functional restore remain separate acceptance gates.
