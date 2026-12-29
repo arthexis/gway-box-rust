@@ -15,7 +15,7 @@ permissions:
 jobs:
   compare:
     name: Replicated pressure (${{ matrix.arch }})
-    timeout-minutes: 75
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -34,8 +34,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends fdisk mtools e2fsprogs
           sudo -n test -c /dev/loop-control || sudo -n modprobe loop
           cargo build --release --locked
-      - name: Measure five rotated repetitions per policy
-        timeout-minutes: 69
+      - name: Measure six balanced repetitions per policy
+        timeout-minutes: 94
         shell: bash
         env:
           BOX_BENCH_SECONDS: ${{ inputs.seconds }}
@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           parent=$(stat -Lc %i /proc/self/ns/mnt)
           sudo -n env BOX_TEST_PARENT_MNT="$parent" \
-            unshare --mount --propagation private python3 -E -s \
+            unshare --mount --propagation private python3 -B -E -s \
             tests/fixtures/pressure_vm.py target/release/gway-box --seconds "$BOX_BENCH_SECONDS" |
             tee "$RUNNER_TEMP/pressure-replicated.jsonl"
       - name: Save per-trial records and medians

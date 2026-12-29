@@ -164,8 +164,10 @@ writes and filesystem IO.
 
 The manually dispatched **Replicated pressure benchmark** workflow runs
 on both native architectures. Select 60, 90 or 120 seconds per trial.
-Each runner performs five repetitions of all six policies. It seeds one
-order and rotates the starting position each repetition. The CPU, block
+Each runner performs six rotations of the six policies so every policy
+occupies every position once. It adds a matched ungated reference
+without telemetry adjacent to the sampled reference, alternating which
+runs first. Both use the same workload and nominal pacing window. The CPU, block
 and service loads use a shared deadline independent of copy progress or
 pacing. Work stops at that deadline, with a bounded final sample and
 file sync. A production copy remains outside this workflow.
@@ -175,15 +177,24 @@ complete epoch is synced and verified against the seed digest before
 truncation. The final partial epoch is verified against its source
 prefix. The report separates epoch sync and verification time, useful
 bytes, loop sector deltas, probe latency, and sampling overhead.
+Loop writes include the competing workload and filesystem overhead.
+The competing payload bytes are recorded separately and are not
+subtracted from device counters as a proxy for physical attribution.
 Sampling overhead includes sampler child CPU time and elapsed time
-beyond the observed counter window. These values characterize the
-observer with sampling enabled. They do not isolate its effect on the
-competing service. Every runner exports the JSONL trials and policy
-medians. Source cache eviction is advisory, and all IO budgets apply
+beyond the observed counter window. The matched reference reports paired deltas for throughput and service
+p95. These are estimates within the isolated lab and remain subject
+to order and host variation. Each invalid trial retains its raw values
+and rejection reasons. Missing load, missing service samples, and less
+than 80% time coverage for any required load, probe or valid telemetry
+window invalidate a long trial. To accept the campaign, require at least
+five valid rows per policy and five valid matched pairs. The summary
+reports the attempted and valid counts per policy and excludes invalid
+rows from medians. Every runner exports the JSONL trials and summaries. Source cache eviction is advisory, and all IO budgets apply
 only to synthetic files.
 
 The ordinary PR checks keep the short six-policy fixture and add
-a 1.5 s timed reference smoke with at least two verified epochs.
+a 1.5 s timed reference smoke with at least two verified epochs and
+a matched run without telemetry.
 To run the full mode in an authorized disposable VM, pass
 `--seconds 60` to the same driver. The official field baseline remains
 1 h 33 min 43 s with 45.91 GB physically written. Virtual loop results

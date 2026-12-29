@@ -11,7 +11,6 @@ import random
 import re
 import resource
 import sys
-import statistics
 import tempfile
 import threading
 import time
@@ -19,11 +18,11 @@ from collections import Counter
 
 from image_layout import compose, identity, run
 from loop_close import attached_image, wait_partitions
+from pressure_campaign import CONTROL, POLICIES, REPETITIONS, summarize, trial_order, validate_row
 
 SEED = 47841
 CHUNK = 64 * 1024
 PAYLOAD_BYTES = 2 * 1024 * 1024
-POLICIES = ("reference", "stop50", "stop70", "stop75", "hysteresis", "adaptive")
 WINDOW_MS = 100
 LOAD_SECONDS = 1.6
 MAX_SECONDS = 12
@@ -100,11 +99,12 @@ class Pacing:
 def cpu_load(start, stop, payload, cpu, deadline):
     os.sched_setaffinity(0, {cpu})
     start.wait()
+    started = time.monotonic()
     hashes = 0
     while time.monotonic() < deadline[0] and not stop.is_set():
         hashlib.sha256(payload).digest()
         hashes += 1
-    return hashes
+    return hashes, time.monotonic() - started
 
 
 def block_load(start, stop, file, payload, deadline):
@@ -112,14 +112,16 @@ def block_load(start, stop, file, payload, deadline):
     # Preallocated before the measurement. Repeated data syncs contend on ext4.
     with file.open("r+b", buffering=0) as stream:
         start.wait()
+        started = last = time.monotonic()
         while time.monotonic() < deadline[0] and not stop.is_set():
             stream.seek((writes % 8) * len(payload))
             if stream.write(payload) != len(payload):
                 raise RuntimeError("short competing write")
             os.fdatasync(stream.fileno())
             writes += 1
+            last = time.monotonic()
             stop.wait(0.01)
-    return writes
+    return writes, last - started
 
 
 def service(start, stop, file, cpu, deadline):
@@ -127,16 +129,17 @@ def service(start, stop, file, cpu, deadline):
     latency = []
     with file.open("rb", buffering=0) as stream:
         start.wait()
-        next_at = time.monotonic()
+        started = last = next_at = time.monotonic()
         while next_at < deadline[0] and not stop.is_set():
             if stop.wait(max(0, next_at - time.monotonic())):
                 break
             stream.seek(0)
             if len(stream.read(4096)) != 4096:
                 raise RuntimeError("short reference-service read")
-            latency.append((time.monotonic() - next_at) * 1000)
+            last = time.monotonic()
+            latency.append((last - next_at) * 1000)
             next_at += 0.02
-    return latency
+    return latency, last - started
 
 
 def percentile(values, fraction):
@@ -188,11 +191,13 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
             file.flush()
             os.fdatasync(file.fileno())
 
-    pacer = Pacing(policy)
+    telemetry = policy != CONTROL
+    pacer = Pacing(policy) if telemetry else None
     observations = {str(n): Counter() for n in (50, 70, 75)}
     peaks = {}
     copied = offset = epochs = paused = windows = 0
-    telemetry_wall = telemetry_window = verification = 0.0
+    telemetry_wall = telemetry_window = covered_window = verification = 0.0
+    sampled = 0
     peak_staging = 0
     deadline = [0.0]
     starts = threading.Event()
@@ -213,17 +218,29 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                 starts.set()
                 while (seconds or copied < PAYLOAD_BYTES) and time.monotonic() < stop_at:
                     sample_start = time.monotonic()
-                    observation = sample(box, devices)
-                    telemetry_wall += time.monotonic() - sample_start
-                    telemetry_window += observation["window_ms"] / 1000
-                    if time.monotonic() >= stop_at:
-                        break
-                    update_peaks(peaks, observation)
-                    for group in observation["comparisons"]:
-                        key = str(group["limits"]["iowait_pct"])
-                        reasons = sorted({f"{r['resource']}:{r['metric']}" for r in group["coincident_reasons"]})
-                        observations[key]["+".join(reasons) or "clear"] += 1
-                    budget = pacer.permit(observation)
+                    if telemetry:
+                        observation = sample(box, devices)
+                        observed = observation["window_ms"] / 1000
+                        telemetry_wall += time.monotonic() - sample_start
+                        telemetry_window += observed
+                        if time.monotonic() >= stop_at:
+                            break
+                        sampled += 1
+                        if (all(row["iowait_pct"] is not None for row in observation["logical_cpus"])
+                                and all(observation[role] is not None for role in ("source", "destination"))):
+                            covered_window += observed
+                        update_peaks(peaks, observation)
+                        for group in observation["comparisons"]:
+                            key = str(group["limits"]["iowait_pct"])
+                            reasons = sorted({f"{r['resource']}:{r['metric']}" for r in group["coincident_reasons"]})
+                            observations[key]["+".join(reasons) or "clear"] += 1
+                        budget = pacer.permit(observation)
+                    else:
+                        # Matched ungated reference with the same sampling cadence.
+                        time.sleep(WINDOW_MS / 1000)
+                        if time.monotonic() >= stop_at:
+                            break
+                        budget = 8
                     windows += 1
                     paused += int(budget == 0)
                     data = reader.read(budget * CHUNK) if budget else b""
@@ -247,9 +264,9 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
             finally:
                 stop.set()
                 starts.set()
-        cpu_cycles = cpu_worker.result()
-        block_writes = block_worker.result()
-        latencies = service_worker.result()
+        cpu_cycles, cpu_coverage = cpu_worker.result()
+        block_writes, block_coverage = block_worker.result()
+        latencies, probe_coverage = service_worker.result()
 
     counters = block_delta(before, block_totals(devices, sequence))
     with target.open("rb") as f:
@@ -260,7 +277,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
         raise RuntimeError("copied data failed integrity check")
     for path in (target, stress, probe):
         path.unlink()
-    return {
+    return validate_row({
         "policy": policy, "seed": SEED,
         "complete": (epochs > 0 if seconds else copied == PAYLOAD_BYTES),
         "duration_target_s": seconds, "verified_epochs": epochs,
@@ -272,15 +289,14 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
         "useful_bytes": copied, "block_bytes": counters, "copy_sync_seconds": elapsed,
         "useful_mib_per_second": copied / 2**20 / elapsed, "sha256": sha,
         "cpu_hashes": cpu_cycles, "competing_writes": block_writes,
+        "competing_payload_bytes": block_writes * len(payload),
+        "coverage_seconds": {"cpu": cpu_coverage, "block": block_coverage,
+                             "probe": probe_coverage, "telemetry": covered_window},
         "probe_count": len(latencies), "probe_p50_ms": percentile(latencies, 0.5),
         "probe_p95_ms": percentile(latencies, 0.95),
-        "observed_peaks": peaks, "sample_windows": windows, "paused_windows": paused, "reason_sets": observations,
-    }
-
-
-def trial_order(policies, repetition):
-    offset = repetition % len(policies)
-    return policies[offset:] + policies[:offset]
+        "observed_peaks": peaks, "sample_windows": sampled, "pacing_windows": windows,
+        "paused_windows": paused, "reason_sets": observations,
+    })
 
 
 def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
@@ -312,7 +328,7 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
             policies = list(POLICIES)
             rng.shuffle(policies)
             for repetition in range(repetitions):
-                order = trial_order(policies, repetition)
+                order = trial_order(policies, repetition, paired=bool(seconds))
                 print(json.dumps({"seed": SEED, "repetition": repetition + 1,
                                   "order": order, "expected_sha256": expected}), flush=True)
                 results = []
@@ -322,7 +338,8 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
                     outcome["repetition"] = repetition + 1
                     print(json.dumps(outcome, sort_keys=True), flush=True)
                     results.append(outcome)
-                require_reference(next(row for row in results if row["policy"] == "reference"))
+                if not seconds:
+                    require_reference(next(row for row in results if row["policy"] == "reference"))
                 all_results.extend(results)
             if timed_smoke:
                 result = trial(box, devices, sequence, source, target_mount,
@@ -330,16 +347,17 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
                 require_reference(result)
                 if result["verified_epochs"] < 2 or result["copy_sync_seconds"] < 1.5:
                     raise RuntimeError("timed smoke did not cover repeated epochs")
-                print(json.dumps({"timed_smoke": result}, sort_keys=True), flush=True)
+                control = trial(box, devices, sequence, source, target_mount,
+                                expected, payload[:128*1024], CONTROL, 1.5)
+                require_reference(control)
+                if control["sample_windows"] or control["telemetry_child_cpu_s"] != 0:
+                    raise RuntimeError("control unexpectedly sampled telemetry")
+                print(json.dumps({"timed_smoke": result, "timed_control": control}, sort_keys=True), flush=True)
             if seconds:
-                summary = {}
-                for policy in policies:
-                    rows = [row for row in all_results if row["policy"] == policy]
-                    metrics = ("useful_mib_per_second", "probe_p95_ms", "telemetry_child_cpu_s",
-                               "telemetry_excess_wall_s")
-                    summary[policy] = {f"median_{key}": statistics.median(row[key] for row in rows)
-                                       for key in metrics}
+                summary = summarize(all_results)
                 print(json.dumps({"summary": summary}, sort_keys=True), flush=True)
+                if not summary["sufficient"]:
+                    raise RuntimeError("insufficient valid trials or matched telemetry pairs")
     finally:
         if int((sysfs / "diskseq").read_text()) != sequence:
             raise RuntimeError("refusing to detach a different loop attachment")
@@ -348,8 +366,7 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
 
 
 def require_reference(outcome):
-    if (not outcome["complete"] or outcome["competing_writes"] == 0
-            or outcome["cpu_hashes"] == 0 or outcome["probe_count"] == 0
+    if (not outcome["valid"]
             or outcome["block_bytes"]["destination"]["written_bytes"] == 0):
         raise RuntimeError("reference trial did not exercise all workload paths")
 
@@ -359,7 +376,7 @@ def main():
     parser.add_argument("box", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--seconds", type=int, choices=(60, 90, 120),
-                      help="fixed-duration trial, five repetitions per policy")
+                      help="fixed-duration trial, six balanced repetitions per policy")
     mode.add_argument("--timed-smoke", action="store_true",
                       help="also check repeated epochs in one short fixed-duration trial")
     args = parser.parse_args()
@@ -370,7 +387,7 @@ def main():
         directory = Path(scratch).resolve()
         compose(directory)
         benchmark(box, directory / "candidate.img", directory, args.seconds,
-                  5 if args.seconds else 1, args.timed_smoke)
+                  REPETITIONS if args.seconds else 1, args.timed_smoke)
 
 
 if __name__ == "__main__":

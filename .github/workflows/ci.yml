@@ -118,6 +118,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -B -E -s tests/fixtures/test_pressure_campaign.py
           parent=$(stat -Lc %i /proc/self/ns/mnt)
           sudo -n env BOX_TEST_PARENT_MNT="$parent" \
             unshare --mount --propagation private python3 -E -s \
