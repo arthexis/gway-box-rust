@@ -181,6 +181,58 @@ class ImageLayout(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "boot references"):
                 compose(Path(tmp), "root=PARTUUID=00000000-02 rootfstype=ext4\n")
 
+    def test_partition_extent_must_match_fixed_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            receipt = compose(directory)
+            image = directory / "candidate.img"
+            with image.open("r+b") as stream:
+                # Extend the second DOS partition one sector past EOF.
+                stream.seek(446 + 16 + 12)
+                stream.write((PARTITIONS[1][1] + 1).to_bytes(4, "little"))
+            with self.assertRaisesRegex(ValueError, "partition table"):
+                verify(image, receipt)
+
+    def test_stale_fstab_in_assembled_ext4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            receipt = compose(directory)
+            image = directory / "candidate.img"
+            root = directory / "root.ext4"
+            stale = directory / "stale-fstab"
+            stale.write_text(
+                references()[1].replace(partition_id(1), partition_id(2)),
+                encoding="ascii",
+            )
+            run("debugfs", "-w", "-R", "rm /etc/fstab", root)
+            run("debugfs", "-w", "-R", f'write "{stale}" /etc/fstab', root)
+            self.assertEqual(
+                run("debugfs", "-R", "cat /etc/fstab", root),
+                stale.read_bytes(),
+            )
+            start, count, _ = PARTITIONS[1]
+            with image.open("r+b") as output, root.open("rb") as source:
+                output.seek(start * SECTOR)
+                transfer(source, output, count * SECTOR)
+            with self.assertRaisesRegex(ValueError, "boot references"):
+                verify(image, receipt)
+
+    def test_image_aliases_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            receipt = compose(directory)
+            image = directory / "candidate.img"
+            alias = directory / "alias.img"
+            alias.symlink_to(image)
+            with self.assertRaisesRegex(ValueError, "exclusive regular image"):
+                verify(alias, receipt)
+            alias.unlink()
+            os.link(image, alias)
+            with self.assertRaisesRegex(ValueError, "exclusive regular image"):
+                verify(image, receipt)
+            alias.unlink()
+            verify(image, receipt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

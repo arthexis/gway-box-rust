@@ -212,3 +212,9 @@ work requires stable hardware identity, mount topology and replacement
 checks, filesystem flush, clean unmount and a durable supervisor receipt.
 The fixture contains synthetic configuration files only. Physical boot
 and functional restore remain separate acceptance gates.
+
+The bounds control extends the ext4 partition one sector past the end of
+the regular file without enlarging it. The verifier rejects the DOS table
+before reading either slice. A separate control replaces only the fstab
+mount reference inside the composed ext4 slice, leaving cmdline.txt intact.
+Image verification also rejects symlinks and hard-linked files.
