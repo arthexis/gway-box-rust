@@ -52,6 +52,8 @@ pub enum Phase {
     Simulated,
     #[cfg(test)]
     LabCopied,
+    #[cfg(test)]
+    LabPublished,
     Failed,
     Cancelled,
     Uncertain,
