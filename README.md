@@ -26,6 +26,8 @@ CI compares clean release builds in separate output directories on each
 native Linux runner. That checks repeatability within one runner image.
 Different linkers or runner images may produce different bytes.
 
+See the [direct rsync lab](docs/direct-copy.md) for test prerequisites and scope.
+
 ## Licensing
 
 This independent scaffold imports no legacy sources or history. Neither
