@@ -146,3 +146,42 @@ The fixture compares the complete access ACL, including a named entry for
 the current UID, a group entry with zero rights and a read mask. It proves
 preservation beyond mode bits. Other owners, default ACL inheritance and
 privileged metadata remain separate acceptance work.
+
+### P3d · Publication of a two-part directory fixture
+
+Run `cargo test --locked --lib supervised::candidate`. The optional layout
+pins two small, nonempty synthetic files under separate system and firmware
+directories. Each is limited to 4096 bytes. The existing plan digest binds
+their contents, UID, GID and permission bits to the request. The system
+fixture requires owner execute permission. This exercises a single user's
+metadata and has no cross-owner restoration capability.
+
+Use the ordinary one-pass copy into a fresh directory. During Closing,
+check the destination identity and both files against the plan. Reject
+links and missing, changed or oversized components. Sync the two component
+directories in addition to the existing file and destination syncs. The
+same supervisor writer publishes the result under the cancellation lock.
+
+| Evidence | Meaning |
+| --- | --- |
+| LabCopied | Ordinary transfer finished without a composition claim |
+| LabPublished | The existing durable job receipt records successful composition of both synthetic components |
+| Successful check by job ID | The bound candidate root and both components still match at inspection time |
+
+Publication here means a local receipt, with no second pointer, promotion
+of a previous generation or boot marker. A failed attempt cannot overwrite
+an occupied destination. Later mutation can invalidate the current check
+while the historical receipt remains unchanged. These checks cover only the
+two named files in a private, quiescent fixture. There is no partition,
+FAT or boot reference handling, unmount, removal signal or physical test.
+
+The negative ownership controls vary the expected UID and GID separately
+in a newly bound plan without changing any account or file ownership.
+A mismatch fails publication. The sync fault checks the recorded I/O
+error at the transfer barrier. It does not simulate power loss.
+Rechecking an archived result requires no source tree. An extra hard link
+invalidates the current check even with identical bytes and permissions.
+Removing that link restores a successful check without republishing.
+Destination identity here is the pair of device and inode numbers under
+quiescent custody. This does not establish permanent media identity or
+protect against concurrent path changes or inode reuse.

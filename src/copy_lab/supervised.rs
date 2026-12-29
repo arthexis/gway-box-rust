@@ -1,4 +1,5 @@
 //! Only the test harness can construct or execute this fixed directory layout.
+mod candidate;
 use super::*;
 use crate::{
     Intent, Job, JobId, MediaFingerprint, Phase, Receipt, RequestId, supervisor::Supervisor,
@@ -25,6 +26,8 @@ pub(crate) struct Manifest {
     profile: Profile,
     homes: Vec<PathBuf>,
     databases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate: Option<candidate::Layout>,
     expires: u64,
     scenario: Scenario,
 }
@@ -210,6 +213,12 @@ fn execute(s: &Supervisor, id: JobId, dir: &Path) -> io::Result<Job> {
             &mut worker,
         )
     });
+    let result = result.and_then(|copy| {
+        if let Some(layout) = &plan.candidate {
+            layout.check(&dir.join("new"), copy.destination, true)?;
+        }
+        Ok(copy)
+    });
     if let Some(e) = worker.observation_error {
         return Err(e);
     }
@@ -224,7 +233,12 @@ fn execute(s: &Supervisor, id: JobId, dir: &Path) -> io::Result<Job> {
                     && c.source == plan.source
                     && !j.cancel_requested =>
             {
-                (Phase::LabCopied, Outcome::Exit(c.status.code()))
+                let phase = if plan.candidate.is_some() {
+                    Phase::LabPublished
+                } else {
+                    Phase::LabCopied
+                };
+                (phase, Outcome::Exit(c.status.code()))
             }
             Ok(_) if j.cancel_requested => (Phase::Cancelled, Outcome::Cancelled(Some(0))),
             Err(Failure::Cancelled(status)) if j.cancel_requested => (
@@ -258,6 +272,7 @@ fn setup(src: &Path, scenario: Scenario) -> (Supervisor, Intent) {
         source: root(src).unwrap(),
         parent: root(dir).unwrap(),
         databases: vec![],
+        candidate: None,
         homes: vec!["/custom-home".into()],
         profile: profile(&[("/", Selection::Include)]),
         expires: SystemTime::now()
