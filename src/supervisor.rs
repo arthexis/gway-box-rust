@@ -45,6 +45,10 @@ fn invalid() -> io::Error {
 }
 
 fn validate(intent: &Intent) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(plan) = &intent.manifest {
+        plan.validate(intent)?;
+    }
     let request = &intent.receipt.request;
     if request.0.trim().is_empty()
         || request.0.chars().any(char::is_control)
@@ -197,6 +201,10 @@ impl Supervisor {
                 intent,
                 phase: Phase::Admitted,
                 cancel_requested: false,
+                #[cfg(test)]
+                destination: None,
+                #[cfg(test)]
+                outcome: None,
             },
         )?;
         drop(dir);
@@ -212,7 +220,7 @@ impl Supervisor {
         self.lookup(id)?.ok_or_else(|| ErrorKind::NotFound.into())
     }
 
-    fn update(
+    pub(crate) fn update(
         &self,
         id: JobId,
         change: impl FnOnce(&mut Job) -> io::Result<()>,
@@ -262,16 +270,12 @@ impl Supervisor {
     }
 
     fn simulate_with(&self, id: JobId, fixture: impl FnOnce()) -> io::Result<Job> {
-        let mut writer = None;
-        let claimed = self.update(id, |job| {
-            if job.phase != Phase::Admitted
-                || job.intent.boot_id != self.boot
-                || job.cancel_requested
-            {
+        let (claimed, writer) = self.claim(id, |intent| {
+            #[cfg(test)]
+            if intent.manifest.is_some() {
                 return Err(invalid());
             }
-            writer = Some(self.writer()?);
-            job.phase = Phase::Inspecting;
+            let _ = intent;
             Ok(())
         })?;
         if claimed.phase.terminal() {
@@ -292,10 +296,35 @@ impl Supervisor {
             Ok(())
         })
     }
+
+    pub(crate) fn claim(
+        &self,
+        id: JobId,
+        check: impl FnOnce(&Intent) -> io::Result<()>,
+    ) -> io::Result<(Job, Option<File>)> {
+        let mut writer = None;
+        let claimed = self.update(id, |job| {
+            if job.phase != Phase::Admitted
+                || job.intent.boot_id != self.boot
+                || job.cancel_requested
+            {
+                return Err(invalid());
+            }
+            check(&job.intent)?;
+            writer = Some(self.writer()?);
+            job.phase = Phase::Inspecting;
+            Ok(())
+        })?;
+        Ok((claimed, writer))
+    }
 }
 
 impl Phase {
     pub(crate) fn terminal(self) -> bool {
+        #[cfg(test)]
+        if self == Self::LabCopied {
+            return true;
+        }
         matches!(
             self,
             Self::Simulated | Self::Closed | Self::Failed | Self::Cancelled

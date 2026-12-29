@@ -165,12 +165,19 @@ fn filters(source: &Path, profile: &Profile, homes: &[&Path]) -> Result<Plan, Fa
 }
 
 fn run(command: &mut Command, cancel: &AtomicBool) -> Result<ExitStatus, Failure> {
-    if cancel.load(Ordering::Acquire) {
+    run_until(command, || cancel.load(Ordering::Acquire))
+}
+
+fn run_until(
+    command: &mut Command,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<ExitStatus, Failure> {
+    if cancelled() {
         return Err(Failure::Cancelled(None));
     }
     let mut child = command.process_group(0).spawn()?;
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancelled() {
             // The unreaped child owns a dedicated process group including local rsync peers.
             let signal = Command::new("/usr/bin/kill")
                 .args(["-INT", "--", &format!("-{}", child.id())])
@@ -199,6 +206,33 @@ fn copy(
     homes: &[&Path],
     cancel: &AtomicBool,
 ) -> Result<Copied, Failure> {
+    transfer(source, destination, profile, homes, &mut Direct(cancel))
+}
+
+trait Control {
+    fn cancelled(&mut self) -> bool;
+    fn stage(&mut self, _phase: crate::Phase, _target: Option<(u64, u64)>) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn configure(&self, _cmd: &mut Command) {}
+    fn sync(&self, dir: &File) -> io::Result<()> {
+        dir.sync_all()
+    }
+}
+struct Direct<'a>(&'a AtomicBool);
+impl Control for Direct<'_> {
+    fn cancelled(&mut self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+fn transfer(
+    source: &Path,
+    destination: &Path,
+    profile: &Profile,
+    homes: &[&Path],
+    control: &mut impl Control,
+) -> Result<Copied, Failure> {
     let identity = root(source)?;
     let parent = destination.parent().ok_or(Failure::Invalid)?;
     let parent_identity = root(parent)?;
@@ -221,11 +255,13 @@ fn copy(
         }
     }
     let rules = filters(source, profile, homes)?;
-    if cancel.load(Ordering::Acquire) {
+    control.stage(crate::Phase::Preparing, None)?;
+    if control.cancelled() {
         return Err(Failure::Cancelled(None));
     }
     fs::DirBuilder::new().mode(0o700).create(destination)?;
     let target = root(destination)?;
+    control.stage(crate::Phase::Copying, Some(target))?;
     let dir = File::open(destination)?;
     let mut cmd = Command::new("rsync");
     cmd.env_clear()
@@ -234,11 +270,13 @@ fn copy(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .args(["-rltpHAXxS", "--whole-file", "--fsync"]);
+    control.configure(&mut cmd);
     for rule in rules.filters {
         cmd.arg("--filter").arg(rule);
     }
     cmd.arg("--").arg(source.join("")).arg(destination.join(""));
-    let status = run(&mut cmd, cancel)?;
+    let status = run_until(&mut cmd, || control.cancelled())?;
+    control.stage(crate::Phase::Closing, None)?;
     if root(source)? != identity || root(destination)? != target || root(parent)? != parent_identity
     {
         return Err(Failure::Invalid);
@@ -248,9 +286,9 @@ fn copy(
             return Err(Failure::Invalid);
         }
     }
-    dir.sync_all()?;
-    File::open(parent)?.sync_all()?;
-    if cancel.load(Ordering::Acquire) {
+    control.sync(&dir)?;
+    control.sync(&File::open(parent)?)?;
+    if control.cancelled() {
         return Err(Failure::Cancelled(Some(status)));
     }
     Ok(Copied {
@@ -261,4 +299,6 @@ fn copy(
     })
 }
 
+mod supervised;
+pub(crate) use supervised::{Manifest, Outcome};
 mod tests;

@@ -63,3 +63,31 @@ flush each filesystem, unmount safely and publish a durable supervisor receipt
 before reporting removal readiness. P2 does not attest those steps or power
 loss recovery. Physical boot and functional restore checks remain separate
 acceptance steps. An exhaustive data comparison is optional.
+
+## P3a · Supervised fixture
+
+Only the test harness connects the controller and rsync. The existing job
+snapshot embeds an immutable request, the profile, declared Codex homes,
+expiry, test scenario, directory and source and parent device/inode pairs.
+The fixed source is `source`. The target is the bound parent plus `new`.
+The plan digest binds the request to those inputs. The created directory's
+actual identity is published before rsync starts. These are local fixture
+identities under the stable-tree assumption, unsuitable for hotplug media.
+
+Admission and phase changes use the same locked, synced publication and
+history as the simulator. The worker claims only a fresh admission on the
+same boot and checks expiry before preparation. Expiry limits starting work.
+It does not interrupt an admitted transfer. Preparing precedes mkdir, Copying
+precedes rsync and Closing precedes final checks and directory sync. A
+successful fixture archives LabCopied with exit zero. Closed remains reserved
+for media. Cancellation is cooperative. A failure or cancellation may leave
+partial data. Do not retry after loss of custody or reuse the destination.
+Reconcile by ID. No extra journal or inventory is created.
+
+On disposable CI VMs only, the final step in each native test job uses the
+existing transient command with a 30 second lab watchdog. Only manager
+submission uses sudo. The worker runs as the ordinary runner UID. A synthetic
+512 KiB file at 128 KiB/s makes the handoff observable. Check launch under
+three seconds, a live transfer after return, cancellation or completion,
+unit and cgroup collection and the reopened archived receipt. Sync failure
+uses an injected EIO in the ordinary tests. This is not a power-loss test.

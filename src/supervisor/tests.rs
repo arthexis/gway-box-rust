@@ -24,6 +24,7 @@ fn intent(name: &str) -> Intent {
         source: MediaFingerprint([3; 32]),
         target: MediaFingerprint([4; 32]),
         boot_id: BOOT,
+        manifest: None,
     }
 }
 

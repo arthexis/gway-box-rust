@@ -53,3 +53,9 @@ jobs:
           case_name=supervisor::tests::systemd_lab::handoff
           "$harness" --ignored --list | grep -Fx "$case_name: test"
           sudo -n timeout 90s "$harness" --ignored --exact "$case_name" --nocapture
+      - name: Exercise supervised directory copy as runner user
+        timeout-minutes: 2
+        run: |
+          set -eo pipefail
+          cargo test --locked --lib copy_lab::supervised::transient_copy -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/copy-test.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/copy-test.log"

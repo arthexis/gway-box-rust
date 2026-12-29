@@ -32,6 +32,9 @@ pub struct Intent {
     pub plan_digest: [u8; 32],
     pub source: MediaFingerprint,
     pub target: MediaFingerprint,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest: Option<copy_lab::Manifest>,
     pub boot_id: [u8; 16],
 }
 
@@ -47,6 +50,8 @@ pub enum Phase {
     Closed,
     /// Fixture completed without copying anything. Never evidence of safe removal.
     Simulated,
+    #[cfg(test)]
+    LabCopied,
     Failed,
     Cancelled,
     Uncertain,
@@ -58,6 +63,12 @@ pub struct Job {
     pub intent: Intent,
     pub phase: Phase,
     pub cancel_requested: bool,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) destination: Option<(u64, u64)>,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outcome: Option<copy_lab::Outcome>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -82,6 +93,6 @@ impl Job {
     }
 }
 
-// P2 is deliberately absent from installed binaries and the supervisor.
+// Directory fixtures are absent from installed binaries.
 #[cfg(test)]
 mod copy_lab;
