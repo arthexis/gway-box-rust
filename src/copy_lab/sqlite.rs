@@ -544,6 +544,12 @@ fn json_extract_index_may_block_even_read_only_validation() {
         );
         drop(ro);
 
+        // Pin both known laboratory results while retaining capability-based
+        // checks for other linked versions.
+        if rusqlite::version_number() == 3_046_001 {
+            assert!(matches!(&integrity, Ok(result) if result == "ok"));
+        }
+        let validated = integrity.is_ok();
         if let Err(error) = integrity {
             assert_eq!(classify(&error), Reason::Compatibility);
             if rusqlite::version_number() == 3_040_001 {
@@ -587,10 +593,18 @@ fn json_extract_index_may_block_even_read_only_validation() {
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(
-            fs::read(output.join("archive.db")).unwrap(),
-            fs::read(&src).unwrap()
-        );
+        let archive = output.join("archive.db");
+        assert_eq!(fs::read(&archive).unwrap(), fs::read(&src).unwrap());
+        sidecars(&archive, false).unwrap();
+        let restored = open(&archive, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let result = restored.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0));
+        if validated {
+            assert_eq!(result.unwrap(), "ok");
+        } else {
+            // Successful transport cannot turn an unavailable validation
+            // into a positive semantic result under the same runtime.
+            assert_eq!(classify(&result.unwrap_err()), Reason::Compatibility);
+        }
     });
 }
 

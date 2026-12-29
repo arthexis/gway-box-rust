@@ -143,3 +143,15 @@ required rsync invocation and avoids serial SQLite work before transfer.
 Measure inspection, archive transfer, native capture, and final sync
 separately on larger representative fixtures. Report external preflight
 timing as a phase duration, separate from end-to-end backup duration.
+
+The restored archive fixture is also reopened for a separate integrity
+check. On the affected runtime, verified byte transport leaves schema
+validation unavailable. On the tested 3.46.1 build, integrity passes
+with the same trust policy.
+
+The independent review repeated the same three-run comparison on x86_64
+tmpfs. Median wall times for ordinary rsync, archive rsync and native API
+were 81.44, 81.96 and 19.66 ms with SQLite 3.40.1. With SQLite 3.46.1 they
+were 81.69, 81.74 and 23.16 ms. These measurements compare complete
+fixture invocations. They do not isolate the marginal cost of including
+an eligible archive in an already running rsync pass.
