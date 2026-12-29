@@ -110,7 +110,8 @@ including their common Git storage. Never follow excluded link targets.
 Use local rsync directly for ext4 and a separate FAT transfer. Avoid whole
 tree staging and unconditional checksum passes. A closed SQLite database
 needs guaranteed writer exclusion for flat copy. Otherwise use the online
-backup API to a target temporary file with bounded contention handling.
+backup API with bounded contention handling. The [SQLite lab](sqlite.md) writes
+directly into a fresh unpublished candidate and fails the entire job on error.
 Fix only destination boot references. Require successful child exits, I/O,
 flush, close and clean unmount before publishing Closed and safe removal.
 Physical boot and functional restore tests separately establish acceptance.

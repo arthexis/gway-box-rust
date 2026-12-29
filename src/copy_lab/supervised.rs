@@ -23,12 +23,14 @@ pub(crate) struct Manifest {
     parent: (u64, u64),
     profile: Profile,
     homes: Vec<PathBuf>,
+    databases: Vec<String>,
     expires: u64,
     scenario: Scenario,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Outcome {
+    Sqlite(sqlite::Issue),
     Exit(Option<i32>),
     Io(Option<i32>),
     Invalid,
@@ -91,6 +93,9 @@ struct Worker<'a> {
 }
 
 impl Control for Worker<'_> {
+    fn databases(&self) -> &[String] {
+        &self.plan.databases
+    }
     fn cancelled(&mut self) -> bool {
         if Instant::now() < self.next_poll {
             return false;
@@ -212,6 +217,7 @@ fn execute(s: &Supervisor, id: JobId, dir: &Path) -> io::Result<Job> {
                 Phase::Cancelled,
                 Outcome::Cancelled(status.and_then(|s| s.code())),
             ),
+            Err(Failure::Sqlite(issue)) => (Phase::Failed, Outcome::Sqlite(issue)),
             Err(Failure::Rsync(status)) => (Phase::Failed, Outcome::Exit(status.code())),
             Err(Failure::Io(e)) => (Phase::Failed, Outcome::Io(e.raw_os_error())),
             _ => (Phase::Failed, Outcome::Invalid),
@@ -237,6 +243,7 @@ fn setup(src: &Path, scenario: Scenario) -> (Supervisor, Intent) {
         directory: dir.to_owned(),
         source: root(src).unwrap(),
         parent: root(dir).unwrap(),
+        databases: vec![],
         homes: vec!["/custom-home".into()],
         profile: profile(&[("/", Selection::Include)]),
         expires: SystemTime::now()
@@ -522,4 +529,71 @@ fn completed_copy_survives_lost_ack_and_late_cancel_without_replay() {
             fs::read(src.join("data")).unwrap()
         );
     });
+}
+
+#[test]
+fn sqlite_selection_skips_raw_wal_and_withholds_incomplete_results() {
+    for corrupt in [false, true] {
+        fixture(|src, dst| {
+            let (s, mut i) = setup(src, Scenario::Normal);
+            let mut plan = i.manifest.take().unwrap();
+            plan.profile = profile(&[("/", Selection::Include)]);
+            let mut writers = Vec::new();
+            for id in ["first", "second"] {
+                let path = format!("/store/{id}.db");
+                let file = src.join(&path[1..]);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let db = rusqlite::Connection::open(&file).unwrap();
+                db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x CHECK(json_valid(x))); INSERT INTO t VALUES ('{}')").unwrap();
+                if corrupt && id == "second" {
+                    db.close().unwrap();
+                    use std::os::unix::fs::FileExt;
+                    File::options()
+                        .write(true)
+                        .open(&file)
+                        .unwrap()
+                        .write_all_at(&[0xff], 100)
+                        .unwrap();
+                } else {
+                    writers.push(db)
+                }
+                plan.profile.base.rules.insert(
+                    id.into(),
+                    crate::Rule {
+                        path: path.into(),
+                        selection: Selection::Include,
+                        required: true,
+                    },
+                );
+                plan.databases.push(id.into());
+            }
+            let intent = plan.bind(i.receipt.request, BOOT).unwrap();
+            let id = intent.receipt.job;
+            s.start(intent, &|_| Ok(())).unwrap();
+            let dir = src.parent().unwrap();
+            let job = execute(&s, id, dir).unwrap();
+            assert_eq!(
+                Supervisor::open(dir, BOOT).unwrap().status(id).unwrap(),
+                job
+            );
+            let store = dst.join("store");
+            assert!(!store.join("first.db-wal").exists());
+            assert!(!store.join("first.db-shm").exists());
+            assert!(store.join("first.db").is_file());
+            if corrupt {
+                assert_eq!(job.phase, Phase::Failed);
+                assert_eq!(
+                    job.outcome,
+                    Some(Outcome::Sqlite(sqlite::Issue {
+                        resource: "second".into(),
+                        stage: sqlite::Stage::Snapshot,
+                        reason: sqlite::Reason::Corrupt
+                    }))
+                );
+            } else {
+                assert_eq!(job.phase, Phase::LabCopied);
+                assert!(store.join("second.db").is_file());
+            }
+        });
+    }
 }

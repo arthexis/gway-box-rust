@@ -18,6 +18,7 @@ use std::{
 #[derive(Debug)]
 enum Failure {
     Invalid,
+    Sqlite(sqlite::Issue),
     Io(io::Error),
     Rsync(ExitStatus),
     Cancelled(Option<ExitStatus>),
@@ -81,12 +82,33 @@ fn inspect(source: &Path, path: &Path) -> Result<Option<fs::FileType>, Failure> 
 
 struct Plan {
     filters: Vec<String>,
+    databases: Vec<(String, PathBuf)>,
     required: Vec<(PathBuf, fs::FileType)>,
 }
 
-fn filters(source: &Path, profile: &Profile, homes: &[&Path]) -> Result<Plan, Failure> {
+fn filters(
+    source: &Path,
+    profile: &Profile,
+    homes: &[&Path],
+    databases: &[String],
+) -> Result<Plan, Failure> {
     let mut required = Vec::new();
     let rules = profile.effective().map_err(|_| Failure::Invalid)?;
+    let mut selected_db = Vec::new();
+    let mut reserved = BTreeSet::new();
+    for id in databases {
+        let rule = rules.get(id).ok_or(Failure::Invalid)?;
+        if !rule.required || rule.selection != Selection::Include {
+            return Err(Failure::Invalid);
+        }
+        let name = literal(&rule.path)?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            if !reserved.insert(format!("{name}{suffix}")) {
+                return Err(Failure::Invalid);
+            }
+        }
+        selected_db.push((id.clone(), rule.path.clone()));
+    }
     let mut by_path = BTreeMap::new();
     let mut parents = BTreeSet::new();
     for home in homes {
@@ -96,7 +118,7 @@ fn filters(source: &Path, profile: &Profile, homes: &[&Path]) -> Result<Plan, Fa
         by_path.insert(home.to_path_buf(), Selection::Exclude);
     }
     let mut selected = false;
-    for rule in rules.values() {
+    for (id, rule) in &rules {
         let path = &rule.path;
         literal(path)?;
         if rule.selection == Selection::Include {
@@ -118,6 +140,13 @@ fn filters(source: &Path, profile: &Profile, homes: &[&Path]) -> Result<Plan, Fa
                 }
                 continue;
             };
+            if databases.contains(id) {
+                if !kind.is_file() {
+                    return Err(Failure::Invalid);
+                }
+            } else if reserved.contains(literal(path)?) {
+                return Err(Failure::Invalid);
+            }
             if kind.is_dir()
                 && path.extension().is_some_and(|e| e == "md")
                 && path
@@ -141,7 +170,8 @@ fn filters(source: &Path, profile: &Profile, homes: &[&Path]) -> Result<Plan, Fa
     }
     // First match wins. Open only needed ancestor directories, then prune
     // implicit runtime homes before any recursive owner inclusion.
-    let mut result: Vec<_> = parents.into_iter().collect();
+    let mut result: Vec<_> = reserved.into_iter().map(|p| format!("- {p}")).collect();
+    result.extend(parents);
     result.push("- .codex".into());
     let all = by_path.remove(Path::new("/")) == Some(Selection::Include);
     // Path ordering places descendants after their parents, so reverse it.
@@ -160,6 +190,7 @@ fn filters(source: &Path, profile: &Profile, homes: &[&Path]) -> Result<Plan, Fa
     }
     Ok(Plan {
         filters: result,
+        databases: selected_db,
         required,
     })
 }
@@ -210,6 +241,9 @@ fn copy(
 }
 
 trait Control {
+    fn databases(&self) -> &[String] {
+        &[]
+    }
     fn cancelled(&mut self) -> bool;
     fn stage(&mut self, _phase: crate::Phase, _target: Option<(u64, u64)>) -> Result<(), Failure> {
         Ok(())
@@ -254,7 +288,7 @@ fn transfer(
             return Err(Failure::Invalid);
         }
     }
-    let rules = filters(source, profile, homes)?;
+    let rules = filters(source, profile, homes, control.databases())?;
     control.stage(crate::Phase::Preparing, None)?;
     if control.cancelled() {
         return Err(Failure::Cancelled(None));
@@ -276,6 +310,12 @@ fn transfer(
     }
     cmd.arg("--").arg(source.join("")).arg(destination.join(""));
     let status = run_until(&mut cmd, || control.cancelled())?;
+    for (resource, path) in rules.databases {
+        let rel = path.strip_prefix("/").map_err(|_| Failure::Invalid)?;
+        sqlite::capture(&resource, &source.join(rel), &destination.join(rel), || {
+            control.cancelled()
+        })?;
+    }
     control.stage(crate::Phase::Closing, None)?;
     if root(source)? != identity || root(destination)? != target || root(parent)? != parent_identity
     {
@@ -299,6 +339,7 @@ fn transfer(
     })
 }
 
+mod sqlite;
 mod supervised;
 pub(crate) use supervised::{Manifest, Outcome};
 mod tests;
