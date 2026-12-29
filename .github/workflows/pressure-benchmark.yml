@@ -2,6 +2,12 @@ name: Replicated pressure benchmark
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Replicated campaign or bounded block calibration
+        type: choice
+        options: [campaign, calibration]
+        default: campaign
+        required: true
       seconds:
         description: Fixed seconds per trial
         type: choice
@@ -34,17 +40,23 @@ jobs:
           sudo apt-get install -y --no-install-recommends fdisk mtools e2fsprogs
           sudo -n test -c /dev/loop-control || sudo -n modprobe loop
           cargo build --release --locked
-      - name: Measure six balanced repetitions per policy
+      - name: Measure pressure in the selected lab mode
         timeout-minutes: 94
         shell: bash
         env:
+          BOX_BENCH_MODE: ${{ inputs.mode }}
           BOX_BENCH_SECONDS: ${{ inputs.seconds }}
         run: |
           set -euo pipefail
           parent=$(stat -Lc %i /proc/self/ns/mnt)
+          case "$BOX_BENCH_MODE" in
+            campaign) args=(--seconds "$BOX_BENCH_SECONDS") ;;
+            calibration) args=(--calibrate) ;;
+            *) exit 2 ;;
+          esac
           sudo -n env BOX_TEST_PARENT_MNT="$parent" \
             unshare --mount --propagation private python3 -B -E -s \
-            tests/fixtures/pressure_vm.py target/release/gway-box --seconds "$BOX_BENCH_SECONDS" |
+            tests/fixtures/pressure_vm.py target/release/gway-box "${args[@]}" |
             tee "$RUNNER_TEMP/pressure-replicated.jsonl"
       - name: Save per-trial records and medians
         if: always()

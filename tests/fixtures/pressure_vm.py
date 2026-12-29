@@ -18,6 +18,7 @@ from collections import Counter
 
 from image_layout import compose, identity, run
 from loop_close import attached_image, wait_partitions
+from pressure_load import Coverage, Load, direct_write, write_budget
 from pressure_campaign import CONTROL, POLICIES, REPETITIONS, summarize, trial_order, validate_row
 
 SEED = 47841
@@ -181,11 +182,11 @@ def verify_epoch(writer, expected):
     writer.truncate()
 
 
-def trial(box, devices, sequence, source, destination, expected, payload, policy, seconds):
+def trial(box, devices, sequence, source, destination, expected, payload, policy, seconds, load=None):
     target = destination / "output"
     stress = destination / "stress"
     probe = destination / "probe"
-    for path, contents in ((stress, payload * 8), (probe, payload[:4096])):
+    for path, contents in ((stress, payload * (load.writers if load else 8)), (probe, payload[:4096])):
         with path.open("wb") as file:
             file.write(contents)
             file.flush()
@@ -195,6 +196,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
     pacer = Pacing(policy) if telemetry else None
     observations = {str(n): Counter() for n in (50, 70, 75)}
     peaks = {}
+    calibration = Coverage() if load else None
     copied = offset = epochs = paused = windows = 0
     telemetry_wall = telemetry_window = covered_window = verification = 0.0
     sampled = 0
@@ -203,9 +205,13 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
     starts = threading.Event()
     stop = threading.Event()
     cpu = min(os.sched_getaffinity(0))
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2 + (load.writers if load else 1)) as pool:
         cpu_worker = pool.submit(cpu_load, starts, stop, payload, cpu, deadline)
-        block_worker = pool.submit(block_load, starts, stop, stress, payload, deadline)
+        if load:
+            writers = [pool.submit(direct_write, starts, stop, stress, payload, deadline, load, index, seconds)
+                       for index in range(load.writers)]
+        else:
+            block_worker = pool.submit(block_load, starts, stop, stress, payload, deadline)
         service_worker = pool.submit(service, starts, stop, probe, cpu, deadline)
         with source.open("rb", buffering=0) as reader, target.open("x+b") as writer:
             try:
@@ -230,6 +236,8 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                                 and all(observation[role] is not None for role in ("source", "destination"))):
                             covered_window += observed
                         update_peaks(peaks, observation)
+                        if calibration:
+                            calibration.observe(observation, observed)
                         for group in observation["comparisons"]:
                             key = str(group["limits"]["iowait_pct"])
                             reasons = sorted({f"{r['resource']}:{r['metric']}" for r in group["coincident_reasons"]})
@@ -265,7 +273,14 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                 stop.set()
                 starts.set()
         cpu_cycles, cpu_coverage = cpu_worker.result()
-        block_writes, block_coverage = block_worker.result()
+        if load:
+            totals = [worker.result() for worker in writers]
+            block_writes = sum(count for count, _, _ in totals)
+            assert block_writes <= load.writers * write_budget(load, seconds, len(payload))
+            spans = [(start, end) for count, start, end in totals if count]
+            block_coverage = min(end - start for start, end in spans) if len(spans) == load.writers else 0.0
+        else:
+            block_writes, block_coverage = block_worker.result()
         latencies, probe_coverage = service_worker.result()
 
     counters = block_delta(before, block_totals(devices, sequence))
@@ -277,7 +292,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
         raise RuntimeError("copied data failed integrity check")
     for path in (target, stress, probe):
         path.unlink()
-    return validate_row({
+    row = validate_row({
         "policy": policy, "seed": SEED,
         "complete": (epochs > 0 if seconds else copied == PAYLOAD_BYTES),
         "duration_target_s": seconds, "verified_epochs": epochs,
@@ -297,9 +312,18 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
         "observed_peaks": peaks, "sample_windows": sampled, "pacing_windows": windows,
         "paused_windows": paused, "reason_sets": observations,
     })
+    if calibration:
+        regime = "busy_without_queue" if load.writers == 1 else "queue"
+        row["calibration"] = calibration.result(
+            regime, seconds, row["valid"] and len(spans) == load.writers
+            and min(cpu_coverage, block_coverage, probe_coverage) >= seconds * 0.8, covered_window,
+        )
+        row["load"] = {"writers": load.writers, "cap_mib_per_s": load.mib_per_second,
+                       "per_writer_writes": [count for count, _, _ in totals]}
+    return row
 
 
-def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
+def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrate):
     expected_image = identity(image)
     node = run("losetup", "--find", "--show", "--partscan", image).decode().strip()
     if not re.fullmatch(r"/dev/loop[0-9]+", node):
@@ -324,6 +348,13 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
                 file.flush()
                 os.fdatasync(file.fileno())
             expected = hashlib.sha256(payload).hexdigest()
+            if calibrate:
+                for writers in (1, 12):
+                    for cap in (16, 32, 64):
+                        row = trial(box, devices, sequence, source, target_mount, expected,
+                                    payload[:128*1024], "reference", 15, Load(writers, cap))
+                        print(json.dumps(row, sort_keys=True), flush=True)
+                return
             all_results = []
             policies = list(POLICIES)
             rng.shuffle(policies)
@@ -353,6 +384,13 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
                 if control["sample_windows"] or control["telemetry_child_cpu_s"] != 0:
                     raise RuntimeError("control unexpectedly sampled telemetry")
                 print(json.dumps({"timed_smoke": result, "timed_control": control}, sort_keys=True), flush=True)
+                for writers in (1, 12):
+                    row = trial(box, devices, sequence, source, target_mount, expected,
+                                payload[:128*1024], "reference", 1.5, Load(writers, 16))
+                    require_reference(row)
+                    if not all(row["load"]["per_writer_writes"]) or row["calibration"]["complete_window_s"] <= 0:
+                        raise RuntimeError("calibration smoke did not exercise its writers and telemetry")
+                    print(json.dumps({"calibration_smoke": row}, sort_keys=True), flush=True)
             if seconds:
                 summary = summarize(all_results)
                 print(json.dumps({"summary": summary}, sort_keys=True), flush=True)
@@ -379,6 +417,7 @@ def main():
                       help="fixed-duration trial, six balanced repetitions per policy")
     mode.add_argument("--timed-smoke", action="store_true",
                       help="also check repeated epochs in one short fixed-duration trial")
+    mode.add_argument("--calibrate", action="store_true", help="bounded block-pressure calibration only")
     args = parser.parse_args()
     if os.geteuid() != 0 or int(os.environ["BOX_TEST_PARENT_MNT"]) == os.stat("/proc/self/ns/mnt").st_ino:
         raise RuntimeError("run only in a disposable private mount namespace")
@@ -387,7 +426,7 @@ def main():
         directory = Path(scratch).resolve()
         compose(directory)
         benchmark(box, directory / "candidate.img", directory, args.seconds,
-                  REPETITIONS if args.seconds else 1, args.timed_smoke)
+                  REPETITIONS if args.seconds else 1, args.timed_smoke, args.calibrate)
 
 
 if __name__ == "__main__":
