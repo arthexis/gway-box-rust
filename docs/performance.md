@@ -130,7 +130,8 @@ worker and a periodic reference read service share one logical CPU.
 The reference probe includes scheduling delay from the requested time.
 
 The harness evaluates all three thresholds for every live sample,
-then reports the coincident reason sets for the same windows. The
+then reports the coincident reason sets and observed CPU, block and PSI
+peaks for those windows. The
 separate copy trials use an ungated laboratory reference, stop/resume
 at 50/70/75, hysteresis and adaptive pacing. The adaptive lab budget
 can shrink during moderate isolated iowait. Disk and other hard

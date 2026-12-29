@@ -144,6 +144,24 @@ def percentile(values, fraction):
     return sorted(values)[math.ceil(fraction * len(values)) - 1]
 
 
+def update_peaks(peaks, observation):
+    def keep(metric, value):
+        if value is not None:
+            peaks[metric] = max(peaks.get(metric, value), value)
+
+    for cpu in observation["logical_cpus"]:
+        keep("logical_iowait_pct", cpu["iowait_pct"])
+        keep("logical_busy_pct", cpu["busy_pct"])
+    for role in ("source", "destination"):
+        disk = observation[role]
+        if disk is not None:
+            for metric in ("busy_pct", "queue_mean", "queue_now"):
+                keep(f"{role}_{metric}", disk[metric])
+    if observation["io_psi"] is not None:
+        keep("io_psi_some_stall_pct", observation["io_psi"]["some_stall_pct"])
+        keep("io_psi_full_stall_pct", observation["io_psi"]["full_stall_pct"])
+
+
 def trial(box, devices, sequence, source, destination, expected, payload, policy):
     target = destination / "output"
     stress = destination / "stress"
@@ -156,6 +174,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
 
     pacer = Pacing(policy)
     observations = {str(n): Counter() for n in (50, 70, 75)}
+    peaks = {}
     copied = paused = windows = 0
     starts = threading.Event()
     stop = threading.Event()
@@ -172,6 +191,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                 starts.set()
                 while copied < PAYLOAD_BYTES and time.monotonic()-start < MAX_SECONDS:
                     observation = sample(box, devices)
+                    update_peaks(peaks, observation)
                     for group in observation["comparisons"]:
                         key = str(group["limits"]["iowait_pct"])
                         reasons = sorted({f"{r['resource']}:{r['metric']}" for r in group["coincident_reasons"]})
@@ -208,7 +228,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
         "cpu_hashes": cpu_cycles, "competing_writes": block_writes,
         "probe_count": len(latencies), "probe_p50_ms": percentile(latencies, 0.5),
         "probe_p95_ms": percentile(latencies, 0.95),
-        "sample_windows": windows, "paused_windows": paused, "reason_sets": observations,
+        "observed_peaks": peaks, "sample_windows": windows, "paused_windows": paused, "reason_sets": observations,
     }
 
 
