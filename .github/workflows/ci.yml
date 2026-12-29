@@ -42,6 +42,12 @@ jobs:
           set -euo pipefail
           cargo test --locked --lib copy_lab::tests::named_acl_round_trip -- --ignored --exact | tee "$RUNNER_TEMP/acl-test.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/acl-test.log"
+      - name: Check partition layout and references in a disposable image
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fdisk mtools e2fsprogs
+          python3 -I tests/fixtures/image_layout.py
       - run: cargo build --release --locked
       - name: Rebuild from clean output and compare
         run: |
