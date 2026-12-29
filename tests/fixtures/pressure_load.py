@@ -95,6 +95,31 @@ class Coverage:
                 "sufficient": bool(valid and measured >= seconds * 0.8 and hit >= 2.0)}
 
 
+def auxiliary_writer(fixture, trial_seconds, pause_start):
+    with Path(fixture).open("r+b", buffering=0) as stream:
+        payload = stream.read(128 * 1024)
+        stream.seek(0)
+        if stream.write(payload) != len(payload):
+            raise RuntimeError("short auxiliary warm-up write")
+        os.fdatasync(stream.fileno())
+    if len(payload) != 128 * 1024:
+        raise RuntimeError("incorrect auxiliary extent")
+    cgroup = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                  if line.startswith("0::/"))
+    print(json.dumps({"cgroup": cgroup}), flush=True)
+    trial_start = float(input())
+    start = trial_start + pause_start + 0.8
+    duration = 1 if trial_seconds <= 8 else 2
+    time.sleep(max(0, start - time.monotonic()))
+    launch, stop = threading.Event(), threading.Event()
+    launch.set()
+    count, first, last = direct_write(launch, stop, Path(fixture), payload, [start + duration],
+                                      Load(1, 8), 0, duration)
+    time.sleep(max(0, trial_start + trial_seconds - time.monotonic()))
+    print(json.dumps({"writes": count, "bytes": count * len(payload),
+                      "first": first, "last": last}), flush=True)
+
+
 def scoped_writer():
     parser = argparse.ArgumentParser()
     parser.add_argument("fixture", type=Path)
@@ -128,4 +153,9 @@ def scoped_writer():
 
 
 if __name__ == "__main__":
-    scoped_writer()
+    import sys
+
+    if sys.argv[1:2] == ["--auxiliary"]:
+        auxiliary_writer(sys.argv[2], *map(int, sys.argv[3:]))
+    else:
+        scoped_writer()
