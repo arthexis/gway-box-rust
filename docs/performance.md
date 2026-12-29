@@ -117,3 +117,37 @@ behavior and provide no evidence of an improved field throughput or
 service latency. A follow-up can use the read-only sampler to capture
 actual contention on equivalent, disposable block workloads before
 considering changes to worker policy.
+
+## Live contention on a disposable Linux runner
+
+Both native CI jobs run `tests/fixtures/pressure_vm.py` in a private
+mount namespace. The harness builds the regular FAT32/ext4 image,
+attaches it by loop, and mounts both synthetic partitions. It uses
+seed 47841 for the shared 2 MiB payload and shuffled trial order. Each
+trial creates fresh output and the same pressure workload. A worker
+does short ext4 writes followed by fdatasync for 1.6 s. A CPU hashing
+worker and a periodic reference read service share one logical CPU.
+The reference probe includes scheduling delay from the requested time.
+
+The harness evaluates all three thresholds for every live sample,
+then reports the coincident reason sets for the same windows. The
+separate copy trials use an ungated laboratory reference, stop/resume
+at 50/70/75, hysteresis and adaptive pacing. The adaptive lab budget
+can shrink during moderate isolated iowait. Disk and other hard
+reasons still stop it. Input pressure is observed through the installed
+binary and the existing read-only sampler. The workload writes
+ordinary files and uses chunk budgets, not rsync throttling.
+
+Each trial reports payload bytes, copy and sync time, useful throughput,
+source and destination block-sector deltas, reference service p50/p95,
+and verification against the expected SHA-256 or the copied prefix
+when time expires. Block deltas include competing writes and filesystem
+overhead. They are physical IO at the virtual loop boundary. A guarded
+trial may return incomplete after the bounded budget. The reference
+must complete and exercise all workload paths for CI to pass.
+
+This is one randomized order per runner, with filesystem cache and
+host load left intact. The virtual loop does not model device caches or
+flash write amplification. The field baseline remains authoritative for
+the field environment. Repeated paired trials on comparable hardware
+are required before changing policy.
