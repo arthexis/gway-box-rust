@@ -209,3 +209,108 @@ fn malformed_state_or_failed_publication_never_submits() {
         );
     });
 }
+
+#[test]
+fn cancelled_before_ack_fences_late_delivery_even_after_next_admission() {
+    fixture(|s| {
+        let (receipt, launch) = s
+            .start(intent("one"), &|id| {
+                let peer = Supervisor::open(&s.root, BOOT)?;
+                assert_eq!(peer.cancel(id)?.phase, Phase::Cancelled);
+                peer.start(intent("two"), &|_| Ok(()))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(launch, Launch::Queued);
+        let old = s.simulate_with(receipt.job, || panic!()).unwrap();
+        assert_eq!(old.phase, Phase::Cancelled);
+        let next = intent("two");
+        assert_eq!(s.status(next.receipt.job).unwrap().intent, next);
+    });
+}
+
+#[test]
+fn retry_after_reboot_checks_the_whole_archived_intent_except_boot() {
+    fixture(|s| {
+        let original = intent("one");
+        let id = s.start(original.clone(), &|_| Ok(())).unwrap().0.job;
+        let result = s.simulate(id).unwrap();
+        let peer = Supervisor::open(&s.root, [8; 16]).unwrap();
+        let mut retry = original;
+        retry.boot_id = peer.boot_id();
+        assert_eq!(
+            peer.start(retry.clone(), &|_| panic!()).unwrap().1,
+            Launch::Existing
+        );
+        for field in 0..5 {
+            let mut changed = retry.clone();
+            match field {
+                0 => changed.device = DeviceId::try_from("other".to_string()).unwrap(),
+                1 => changed.profile_revision += 1,
+                2 => changed.plan_digest[0] ^= 1,
+                3 => changed.source.0[0] ^= 1,
+                _ => changed.target.0[0] ^= 1,
+            }
+            assert_eq!(
+                peer.start(changed, &|_| panic!()).unwrap_err().kind(),
+                ErrorKind::AlreadyExists
+            );
+        }
+        assert_eq!(peer.status(id).unwrap(), result);
+    });
+}
+
+#[test]
+fn terminal_active_survives_interrupted_archive_and_stale_pending_file() {
+    fixture(|s| {
+        let original = intent("one");
+        let id = s.start(original.clone(), &|_| Ok(())).unwrap().0.job;
+        let terminal = s.cancel(id).unwrap();
+        // Recreate the on-disk boundary after committing active but before archival.
+        fs::rename(s.history(id), s.root.join("active.json")).unwrap();
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(s.root.join(".pending"))
+            .unwrap()
+            .write_all(b"{")
+            .unwrap();
+        let peer = Supervisor::open(&s.root, BOOT).unwrap();
+        assert_eq!(
+            peer.start(original, &|_| panic!()).unwrap().1,
+            Launch::Existing
+        );
+        let (new, _) = peer.start(intent("two"), &|_| Ok(())).unwrap();
+        assert_eq!(peer.archived(id).unwrap(), Some(terminal));
+        assert_eq!(peer.status(new.job).unwrap().phase, Phase::Admitted);
+        for path in [s.history(id), s.root.join("active.json")] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    });
+}
+
+#[test]
+fn separate_process_cannot_claim_or_reconcile_a_live_worker() {
+    const CHILD: &str = "BOX_TEST_LIVE_WORKER_DIRECTORY";
+    let id = intent("one").receipt.job;
+    if let Some(path) = std::env::var_os(CHILD) {
+        let peer = Supervisor::open(Path::new(&path), BOOT).unwrap();
+        assert_eq!(peer.status(id).unwrap().phase, Phase::Inspecting);
+        assert!(peer.reconcile(id).is_err());
+        assert!(peer.simulate(id).is_err());
+        assert!(peer.cancel(id).unwrap().cancel_requested);
+        return;
+    }
+    fixture(|s| {
+        s.start(intent("one"), &|_| Ok(())).unwrap();
+        let result = s.simulate_with(id, || {
+            let exit = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "supervisor::tests::separate_process_cannot_claim_or_reconcile_a_live_worker"])
+                .env(CHILD, &s.root)
+                .status().unwrap();
+            assert!(exit.success());
+        }).unwrap();
+        assert_eq!(result.phase, Phase::Cancelled);
+    });
+}

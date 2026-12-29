@@ -59,6 +59,37 @@ and a fake manager. The command test inspects arguments without starting
 a service. Effective cgroup independence and collection still require a
 separate authorized systemd laboratory before integration.
 
+## P1b recovery evidence
+
+A cancellation can finish before a positive queue acknowledgement. The
+receipt still identifies the cancelled job. A late delivery cannot claim
+a newer job. A retry across boots retains the original boot and checks
+device, profile revision, plan digest and both fingerprints. A separate
+process can request cancellation while worker custody prevents takeover.
+
+The interrupted archive fixture starts with a complete terminal active
+record and a partial private temporary file. A subsequent admission must
+archive the old result first. This tests a filesystem layout after a cut,
+without simulating a real power loss.
+
+### Open durability finding
+
+In a separate Linux fault test a fake manager returned immediately. A
+test-only linker wrapper returned EIO from directory fsync after rename
+and on subsequent sync attempts. Reopening the same store gave these
+observations in the first P1b implementation.
+
+| Failed directory sync | Initial result | Reopened status and retry |
+| --- | --- | --- |
+| Admission | start returned EIO, zero manager calls | Admitted and Existing |
+| Cancellation before archival | cancel returned EIO | Cancelled and Existing |
+
+Rename makes the new name visible before durability is confirmed. Reads
+and duplicate returns did not re-establish that boundary. Keep the job
+fenced and surface uncertainty or an error until persistence is established.
+Never submit again to repair a missing acknowledgement. A failure syncing
+the archive rename is distinct when terminal active state was already synced.
+
 ## Planned sequence
 
 ```mermaid

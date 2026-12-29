@@ -40,16 +40,24 @@ bootstrap, approval protocol, scheduler, timer or enable switch is needed.
    Acknowledgement covers queueing only. Query the same record if the
    response was lost or the unit already disappeared.
 
-Restart=no prevents an unconditional replay. Explicit recovery may start a
-new invocation of the same job only at a proven read-only boundary. On
-manager timeout, return the correlation and unresolved launch status promptly.
-A fresh boot needs explicit reconciliation of unfinished jobs.
+Restart=no prevents an unconditional replay. P1b never resubmits a
+reserved job. Explicit reconciliation can fence a queued worker before it
+claims custody, even if the manager later acknowledges the launch. A future
+restart needs a proven read-only boundary. A host reboot requires explicit
+reconciliation of unfinished jobs. The transient unit alone cannot resume them.
 
 Remote's execution timeout, CPU quota and memory budget end with the launcher.
 Do not propagate them to the job. Honor actual admission restrictions and
 explicit cancellation. Use one streaming writer with bounded buffers. Measure
 host contention before tuning Nice or IOWeight. Keep normal system-wide
 resource protections. Progress and stall detection belong to Box.
+
+The command test inspects the submission arguments only. Before integration,
+hold a fixture worker open, inspect the service and ancestor cgroups, stop
+the submitting client and Remote, and verify continued worker progress.
+Check memory, CPU and runtime limits on the effective hierarchy. Observe
+active, failed and collected units and read the same receipt after collection.
+The client timeout does not bound directory lock waits or filesystem I/O.
 
 ## Minimal durable state
 
