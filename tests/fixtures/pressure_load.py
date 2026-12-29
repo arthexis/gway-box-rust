@@ -1,8 +1,13 @@
 """Bounded direct-write calibration for the disposable ext4 fixture."""
 from collections import Counter
 from dataclasses import dataclass
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
 import mmap
 import os
+from pathlib import Path
+import threading
 import time
 
 
@@ -88,3 +93,39 @@ class Coverage:
         return {"windows": dict(self.counts), "longest_observed_s": dict(self.longest),
                 "complete_window_s": measured, "target": regime,
                 "sufficient": bool(valid and measured >= seconds * 0.8 and hit >= 2.0)}
+
+
+def scoped_writer():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("fixture", type=Path)
+    for name in ("writers", "cap", "seconds", "pause_start", "pause_end"):
+        parser.add_argument(name, type=int)
+    args = parser.parse_args()
+    setting = Load(args.writers, args.cap)
+    with args.fixture.open("rb") as stream:
+        payload = stream.read(128 * 1024)
+    write_budget(setting, args.seconds, len(payload))
+    cgroup = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                  if line.startswith("0::/"))
+    print(json.dumps({"cgroup": cgroup}), flush=True)
+    start_at = float(input())
+    deadline = [start_at + args.seconds]
+    start, stop = threading.Event(), threading.Event()
+    pause_hits = [None] * setting.writers
+
+    def progress(index):
+        now = time.monotonic()
+        if start_at + args.pause_start + 0.25 <= now < start_at + args.pause_end - 0.25:
+            pause_hits[index] = now
+
+    with ThreadPoolExecutor(max_workers=setting.writers) as pool:
+        jobs = [pool.submit(direct_write, start, stop, args.fixture, payload, deadline,
+                            setting, index, args.seconds, progress) for index in range(setting.writers)]
+        time.sleep(max(0, start_at - time.monotonic()))
+        start.set()
+        totals = [job.result() for job in jobs]
+    print(json.dumps({"totals": totals, "pause_hits": pause_hits}), flush=True)
+
+
+if __name__ == "__main__":
+    scoped_writer()

@@ -35,13 +35,16 @@ class CoverageTest(unittest.TestCase):
                 {"pswpin": 0, "pswpout": 0}, {})
         with patch.object(sampler, "snapshot", return_value=snap):
             sampler.start(100, (("copy", 3), ("pause", 6)))
-            sampler.tick(101)
-            sampler.tick(103)
-            sampler.mark(103.01, "pause")
-            sampler.tick(104)
-        self.assertEqual([x["phase"] for x in sampler.trace], ["copy", "mixed", "mixed"])
+            sampler.tick(100.5)
+            sampler.tick(101.5)
+            sampler.tick(103.5)
+            sampler.mark(103.6, "pause")
+            sampler.tick(104.5)
+            sampler.tick(105.5)
+        self.assertEqual([x["phase"] for x in sampler.trace], ["mixed", "copy", "mixed", "mixed", "pause"])
         self.assertEqual(sampler.coverage.seen["copy", "source"], 1)
-        self.assertEqual(sampler.coverage.seen["pause", "source"], 0)
+        self.assertEqual(sampler.coverage.seen["pause", "source"], 1)
+        self.assertEqual(sampler.expected["pause"], 2)
 
     def test_counter_reset_and_absence_are_missing(self):
         self.assertIsNone(delta({"some": 9}, {"some": 1}))

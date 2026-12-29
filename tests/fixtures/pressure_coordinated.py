@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
 
@@ -52,13 +53,18 @@ def grouped_delta(before, after, groups):
     return {key: delta((before or {}).get(key), (after or {}).get(key)) for key in groups}
 
 
-def cgroups(units):
+def cgroups(units, competitor=None):
     root = Path("/sys/fs/cgroup")
     paths = {}
     own = read(Path("/proc/self/cgroup"),
                lambda text: next(line[3:] for line in text.splitlines() if line.startswith("0::/")))
     if own:
         paths["box"] = root / own.lstrip("/")
+    if competitor:
+        path = (root / competitor.lstrip("/")).resolve()
+        if competitor == "/" or not path.is_relative_to(root) or not identity(path):
+            raise ValueError("invalid competitor cgroup")
+        paths["competitor"] = path
     if len(units) > 8 or len(set(units)) != len(units):
         raise ValueError("select at most eight distinct services")
     for unit in units:
@@ -73,6 +79,8 @@ def cgroups(units):
         if not path.is_relative_to(root):
             raise ValueError("service cgroup outside cgroup v2")
         paths[unit] = path
+    if competitor and "box" not in paths:
+        raise ValueError("missing Box cgroup")
     if any(a == b or a in b.parents for i, a in enumerate(paths.values())
            for j, b in enumerate(paths.values()) if i != j):
         raise ValueError("overlapping cgroup selections")
@@ -171,19 +179,20 @@ class Sampler:
     def start(self, when, boundaries):
         self.last = self.snapshot()
         self.start_at = self.last_at = when
-        self.next_index = 1
+        self.next_index = 0
         self.boundaries = boundaries
         self.transitions = []
         self.coverage = Coverage()
-        self.expected = Counter(phase for index in range(1, boundaries[-1][1] + 1)
-                                for phase in [self.interval(index - 1, index)])
+        self.expected = Counter({phase: end - start - 1
+                                 for (phase, end), start in
+                                 zip(boundaries, [0, *(end for _, end in boundaries[:-1])], strict=True)})
         self.trace.clear()
         self.samples = 0
 
     def interval(self, left, right):
         start = 0
         for phase, end in self.boundaries:
-            if start <= left and right <= end + 0.05:
+            if start <= left and right <= end:
                 return phase
             start = end
         return "mixed"
@@ -192,14 +201,20 @@ class Sampler:
         self.transitions.append((now - self.start_at, state))
 
     def tick(self, now):
-        index = int(now - self.start_at)
-        if index < self.next_index or index > self.boundaries[-1][1]:
+        offset = now - self.start_at - 0.5
+        if offset < 0:
+            return
+        index = int(offset)
+        if index < self.next_index or index >= self.boundaries[-1][1]:
             return
         cpu = time.thread_time_ns()
         prior_cpu = self.cpu_ns
         after = self.snapshot()
         elapsed = now - self.last_at
+        planned = self.interval(index - 0.5, index + 0.5)
         phase = self.interval(self.last_at - self.start_at, now - self.start_at)
+        if phase != planned:
+            phase = "mixed"
         if any(self.last_at - self.start_at < when <= now - self.start_at
                for when, _ in self.transitions):
             phase = "mixed"
@@ -214,42 +229,53 @@ class Sampler:
         if paging is not None and set(paging) == {"pswpin", "pswpout"}:
             present.add("swap")
         fields = {"rbytes", "wbytes", "rios", "wios"}
-        present.update(key for key, group in groups.items()
-                       if all(any(group[number] is not None and fields <= group[number].keys()
-                                  for number in (disk.number, disk.backing))
-                              for disk in self.disks.values()))
-        required = {*self.disks, "psi", "swap", *self.groups}
-        if required <= present:
-            present.add("all")
+        present.update(f"{key}@{number}" for key, group in groups.items()
+                       for number, row in group.items() if row is not None and fields <= row.keys())
+        if {*self.disks, "psi", "swap"} <= present:
+            present.add("core")
         if index == self.next_index:
             self.coverage.observe(index, phase, present)
         else:
             self.coverage.observe(index, "mixed", set())
             phase = "mixed"
-        residual = {}
-        for role, disk in self.disks.items():
-            items = [group[disk.number] for group in groups.values()]
-            totals = blocks[role]
-            if totals is not None and items and all(item and {"rbytes", "wbytes"} <= item.keys()
-                                                    for item in items):
-                residual[role] = {kind: totals[kind + "_bytes"] - sum(item[short] for item in items)
-                                  for kind, short in (("read", "rbytes"), ("written", "wbytes"))}
         self.trace.append({"tick": index, "elapsed_s": elapsed, "phase": phase,
                            "block": blocks, "psi_us": pressure, "swap_bytes": paging,
-                           "cgroup_io": groups, "unattributed_bytes": residual})
+                           "cgroup_io": groups})
         self.last, self.last_at, self.next_index = after, now, index + 1
         self.samples += 1
         self.cpu_ns = prior_cpu + time.thread_time_ns() - cpu
 
     def report(self):
-        import json
-        names = (*self.disks, "psi", "swap", *self.groups, "all")
-        # Account for measured heap allocations in a paired run separately.
+        # The trace owns only bounded built-in containers. Count each retained object once.
+        visited = set()
+
+        def retained(value):
+            if id(value) in visited:
+                return 0
+            visited.add(id(value))
+            if isinstance(value, dict):
+                values = (*value.keys(), *value.values())
+            elif isinstance(value, (list, tuple, deque)):
+                values = value
+            else:
+                values = ()
+            return sys.getsizeof(value) + sum(map(retained, values))
+
+        core = (*self.disks, "psi", "swap", "core")
+        accounting = tuple(f"{group}@{number}" for group in self.groups for number in sorted(self.numbers))
+        coverage = self.coverage.report(self.expected, (*core, *accounting))
+        qualified = all(row["core"]["qualified"] for row in coverage.values())
+        accounting_qualified = bool(accounting) and all(
+            row[name]["qualified"] for row in coverage.values() for name in accounting)
         return {"devices": {name: disk.describe() for name, disk in self.disks.items()},
+                "cgroups": {name: {"path": str(path), "identity": original}
+                            for name, (path, original) in self.groups.items()},
                 "transitions": self.transitions,
                 "shared_backing": len({disk.backing for disk in self.disks.values()}) < len(self.disks),
-                "coverage": self.coverage.report(self.expected, names),
+                "coverage": coverage, "core_qualified": qualified,
+                "full_qualified": qualified and accounting_qualified,
+                "accounting": "observed layers only; unobserved activity is unattributed",
                 "sampled_ticks": self.samples, "trace_dropped": self.samples - len(self.trace),
                 "sampler_cpu_s": self.cpu_ns / 1e9,
-                "trace_json_bytes": len(json.dumps(list(self.trace)).encode()),
+                "retained_trace_bytes": retained(self.trace),
                 "windows": list(self.trace)}
