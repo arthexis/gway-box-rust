@@ -1,0 +1,80 @@
+# Performance baseline and pressure measurements
+
+The successful Box Python field run took **1 h 33 min 43 s** and wrote
+**45.91 GB physically**. Root rsync took **72 min 27 s**, including
+**28 min 51 s** of pressure pauses (39.8% of the root phase).
+Destination classification took **6 min 8 s** and SQLite capture took
+**2 min 26 s**. The preflight validated **305/305** SQLite families,
+including **22** previously blocked by SQLite compatibility. The pause
+time is part of the root-copy time. Synthetic storage and runner data
+provide laboratory comparisons. A field comparison requires an
+authorized run with comparable hardware, workload and data selection.
+
+## Observe a sample
+
+Run `gway-box pressure-sample --window-ms 1000 --psi`. To observe known
+block devices, supply `--source /absolute/device` or
+`--destination /absolute/device`. With neither supplied the command
+observes CPU and optional IO PSI only. It reads procfs and sysfs and
+writes one JSON record to stdout. The command does not open block nodes,
+persist samples or act on the comparisons.
+
+CPU busy and iowait use per-logical-CPU tick deltas. Busy excludes idle
+and iowait. Guest counters are already represented in user counts.
+Regressed counters and zero-tick windows report unavailable percentages.
+A changed logical CPU set rejects the window. Runnable and blocked counts
+are end-of-window observations. For a supplied block device, the sampler
+compares canonical path, device major and minor, sysfs directory identity
+and diskseq where available. Device changes or counter regression reject
+the sample. A null diskseq records that the kernel does not expose an
+attachment sequence. The read-only identity is insufficient for custody.
+
+Block busy divides time in IO by elapsed time. Mean queue depth divides
+weighted IO time by elapsed time. Current queue depth is the in-flight
+count at the end of the window. Read and write totals are kernel sectors
+times 512 bytes. They count IO attributed to the sampled block device,
+including unrelated work. They are neither payload bytes nor measurements
+of flash write amplification. Avoid summing aliases or a partition and
+its parent. Each block window reports its own duration. Optional IO PSI
+uses kernel stall totals and is reported separately from threshold
+comparisons.
+
+Each sample evaluates iowait at 50, 70 and 75 percent with the same
+remaining thresholds. Report every exceeded limit with observed value,
+unit in its metric name where relevant, device role or CPU and limit.
+The legacy reference uses a 1–3 s delta, samples every 15 s and applies
+strict thresholds above 50% logical iowait, 95% busy, queue mean or
+in-flight count 8, runnable tasks per CPU 3 and blocked tasks 6.
+Its retry intervals are 1, 2, 4, 8 and 10 s without hysteresis.
+A higher iowait threshold can remove one reason while block pressure
+continues to exceed its limit. These comparisons make no scheduling
+decision and preserve the existing behavior.
+
+## Compare policies in a disposable environment
+
+Run `python3 -E -s tests/fixtures/pressure_bench.py target/debug/gway-box`.
+It copies the same 8 MiB payload with and without a fixed 4 MiB/s limit,
+reports useful throughput, a synthetic read-latency probe and post-copy
+content verification, and counts threshold hits on complete sample
+windows during each transfer. Scratch storage and page cache dominate
+small runs. An uncapped copy can complete before the first full window.
+
+Next, collect the same samples during equivalent repeated runs with
+controlled block and competing service load. Compare 50/70/75 on the
+same traces before testing adaptive throughput and hysteresis on
+separate runs. Keep the existing disk guards and compare useful
+throughput, service latency, attributed read/write bytes and integrity.
+A later worker integration should accumulate phase duration and
+useful bytes, observed/threshold/causal pause events, pause and resume
+duration, attributed device counters, peak SQLite staging, verification
+and SQLite time. Keep that in memory during sampling and publish
+summaries through the existing durable receipt. The current increment
+exercises observations and a scratch benchmark. It does not implement
+adaptive control or worker phase accounting.
+
+For destination classification, compare a cached inventory plus
+reinspection of new, changed or uncertain entries against a complete
+scan over the same fixture. Preserve the complete scan as the reference
+until the incremental result agrees, including newly introduced SQLite
+families. SQLite capture is a smaller baseline cost than root pressure
+and destination classification.
