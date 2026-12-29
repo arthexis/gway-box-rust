@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod audit;
+pub mod pressure;
 pub mod profile;
 pub mod supervisor;
 pub mod systemd;

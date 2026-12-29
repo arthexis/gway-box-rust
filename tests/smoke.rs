@@ -106,3 +106,25 @@ fn cli_rejects_non_utf8_without_panicking() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn pressure_cli_observes_a_real_window_without_implicit_devices() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gway-box"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["pressure-sample", "--window-ms", "20", "--psi"]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value["window_ms"].as_f64().unwrap() >= 20.0);
+    assert_eq!(value["io_psi_requested"], true);
+    assert!(value["source"].is_null() && value["destination"].is_null());
+    assert!(!value["logical_cpus"].as_array().unwrap().is_empty());
+    assert_eq!(value["comparisons"][0]["limits"]["iowait_pct"], 50);
+    assert_eq!(value["comparisons"][2]["limits"]["iowait_pct"], 75);
+    let invalid = run(&["pressure-sample", "--source", "/dev/null"]);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+}

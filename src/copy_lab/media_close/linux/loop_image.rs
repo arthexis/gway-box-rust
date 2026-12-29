@@ -116,7 +116,27 @@ fn kernel_loop_close() {
     let case = env::var("BOX_LOOP_CASE").unwrap();
     crate::copy_lab::tests::fixture(|src, _| {
         let backing = Backing::new(image.clone(), &env::var("BOX_LOOP_NAME").unwrap()).unwrap();
+        let node = backing.node.display().to_string();
         let mut adapter = backing.mount(src).unwrap();
+        if case == "success" {
+            let source = PathBuf::from(format!("{node}p1"));
+            let destination = PathBuf::from(format!("{node}p2"));
+            let sample = crate::pressure::sample(
+                std::time::Duration::from_millis(20),
+                Some(&source),
+                Some(&destination),
+                false,
+            )
+            .unwrap();
+            let sample = serde_json::to_value(sample).unwrap();
+            let seq = adapter.observe().unwrap().attachment;
+            assert_eq!(sample["source"]["identity"]["diskseq"], seq);
+            assert_eq!(sample["destination"]["identity"]["diskseq"], seq);
+            assert_ne!(
+                sample["source"]["identity"]["minor"],
+                sample["destination"]["identity"]["minor"]
+            );
+        }
         assert!(
             fs::read_to_string(adapter.paths[0].join("cmdline.txt"))
                 .unwrap()
