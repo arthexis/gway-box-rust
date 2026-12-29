@@ -1,2 +1,32 @@
-# gway-box-rust
-On-demand, recovery-focused Raspberry Pi backups with a small Rust core.
+# GWay Box Rust
+
+On-demand recovery for Linux devices. Design and development only.
+
+P0 exposes only `gway-box --help` and `gway-box --version`. Other arguments
+return exit code 2. The library models in-memory values and conservative
+recovery decisions. It neither starts a job nor touches backup media.
+
+- [Architecture and handoff](docs/architecture.md)
+- [Roadmap and release gates](docs/roadmap.md)
+
+## Development
+
+Use the pinned Rust toolchain and committed lockfile.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+CI compares clean release builds in separate output directories on each
+native Linux runner. That checks repeatability within one runner image.
+Different linkers or runner images may produce different bytes.
+
+## Licensing
+
+This independent scaffold imports no legacy sources or history. Neither
+reference repository (GWay Box and GWay Remote Rust) provided a verified
+license to inherit at project initialization. No license is granted here.
+Publishing a crate remains disabled pending an explicit licensing decision.
