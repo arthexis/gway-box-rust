@@ -473,3 +473,6 @@ mod tests {
         assert!(logical_cpus(&a, &b).unwrap()[0].iowait_pct.is_none());
     }
 }
+
+#[cfg(test)]
+mod controlled;

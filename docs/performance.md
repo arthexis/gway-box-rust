@@ -78,3 +78,42 @@ scan over the same fixture. Preserve the complete scan as the reference
 until the incremental result agrees, including newly introduced SQLite
 families. SQLite capture is a smaller baseline cost than root pressure
 and destination classification.
+
+## Controlled trace and separate copy trials
+
+Run `cargo test --locked --lib pressure::controlled -- --nocapture`.
+The test feeds the sampler's existing threshold evaluator a fixed
+12-window trace. It covers isolated iowait, isolated disk busy,
+coincident iowait and disk pressure, a brief clear window, another
+queue burst and sustained recovery. The trace values are injected
+inputs, and the time scale is compressed to 10 ms per window.
+
+| Iowait limit | Windows with any reason | Iowait-only windows |
+| --- | ---: | ---: |
+| 50% | 6/12 | 3 |
+| 70% | 5/12 | 2 |
+| 75% | 4/12 | 1 |
+
+At the coincident peak, busy, mean queue and in-flight pressure still
+trigger at 75%. Adjusting iowait cannot remove those stops.
+
+The copy trial repeats that trace with identical 2.5 MiB payloads and
+new destinations for each candidate. Its reference pauses on any
+reason and resumes on the first clear sample. A second candidate
+requires two clear windows to resume. The adaptive candidate also
+reduces the chunk budget under isolated intermediate iowait in the
+lab, and ramps back up after recovery. Disk limits and iowait above
+75% stop the adaptive candidate. The stop/resume reference is a
+simplified laboratory model of the legacy controller.
+
+Every run validates identical output, counts useful bytes and paused
+windows, syncs the file and times a scratch read probe. One isolated
+x86_64 run measured 0.430 s and 23 paused windows for the simplified
+reference, 0.607 s and 40 for hysteresis, and 0.743 s and 36 for the
+adaptive candidate. The trace is fixed independently of the controller.
+The copy uses fixed-size Rust reads and writes rather than rsync.
+The probe reads warmed scratch data. These results exercise controller
+behavior and provide no evidence of an improved field throughput or
+service latency. A follow-up can use the read-only sampler to capture
+actual contention on equivalent, disposable block workloads before
+considering changes to worker policy.

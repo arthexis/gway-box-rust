@@ -32,7 +32,7 @@ pub(super) fn profile(selectors: &[(&str, Selection)]) -> Profile {
     }
 }
 
-pub(super) fn fixture(test: impl FnOnce(&Path, &Path)) {
+pub(crate) fn fixture(test: impl FnOnce(&Path, &Path)) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "box-copy-{}-{}",

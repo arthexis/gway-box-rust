@@ -355,3 +355,4 @@ mod sqlite;
 mod supervised;
 pub(crate) use supervised::{Manifest, Outcome};
 mod tests;
+pub(crate) use tests::fixture;
