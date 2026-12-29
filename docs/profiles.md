@@ -49,3 +49,36 @@ filesystem coverage, resolved symlinks or safe copy filters. Those checks
 belong to the later planner. A durable caller must hold its own lock,
 reload the current profile before apply and publish atomically. An active
 job keeps its original revision.
+
+
+## Review boundaries
+
+The [profile tests](../tests/profile.rs) distinguish a change in defaults
+from an effective change. When an incoming path converges on an owner pin,
+keep the pin across a JSON round trip. Moving the path again requires review.
+Removing a pin can leave the effective rules unchanged and still invalidate
+a pending review. Compare the entire snapshot, including owner intent.
+
+Removing an unpinned ID and introducing another at the same path yields
+two changes. A path collision with a local rule can invalidate the combined
+candidate even with an empty conflict list. Check the result of changes()
+and apply(). Resolve collisions in the source inputs and review again.
+Neither an error nor revision overflow should replace the current snapshot.
+
+## P1a validation findings
+
+The following synthetic probes are separate from the passing suite.
+Start each from a fresh example. Retest these before accepting strict
+snapshot validation.
+
+| Probe | Observed in the first P1a implementation | Expected boundary |
+| --- | --- | --- |
+| Embed a JSON NUL escape in the device or a consistently renamed resource ID | Accepted | Reject control characters in identifiers |
+| Replace the drafts override object with `[null, "Include"]` | Accepted as an explicit inclusion | Require named fields in JSON objects |
+| After creating a review, change the local path in memory to `/example/./manuals` | effective() rejects it but apply() replaces it | Reject an invalid current snapshot before replacement |
+
+The last case uses a public in-memory value. The validated JSON loader
+already rejects that path. A future caller must reload and validate while
+holding the publication lock. The JSON contract has no timestamp field.
+A required flag applies to the effective resource ID. If its path is
+overridden, inspect the effective path before assuming default coverage.
