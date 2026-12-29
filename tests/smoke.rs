@@ -46,6 +46,7 @@ fn loss_does_not_replay_writes() {
         (Phase::Closing, Reconcile, Reconcile),
         (Phase::Uncertain, Reconcile, Reconcile),
         (Phase::Closed, ReturnResult, ReturnResult),
+        (Phase::Simulated, ReturnResult, ReturnResult),
         (Phase::Failed, ReturnResult, ReturnResult),
         (Phase::Cancelled, ReturnResult, ReturnResult),
     ];

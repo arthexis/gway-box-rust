@@ -2,9 +2,9 @@
 
 On-demand recovery for Linux devices. Design and development only.
 
-The CLI exposes only `gway-box --help` (`-h`) and `gway-box --version`. Other arguments
-return exit code 2. The library models in-memory values and conservative
-recovery decisions. It neither starts a job nor touches backup media.
+The public CLI provides help and version information. P1b adds a library
+supervisor and an internal simulation worker. It has no backup engine,
+installation, Remote endpoint or media operations. Do not deploy it.
 
 - [Device profile review and synthetic examples](docs/profiles.md)
 - [Architecture and handoff](docs/architecture.md)
