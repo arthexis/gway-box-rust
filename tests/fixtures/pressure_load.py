@@ -22,7 +22,7 @@ def write_budget(setting, seconds, size):
     return int(seconds * setting.mib_per_second * 2**20 // size // setting.writers)
 
 
-def direct_write(start, stop, file, payload, deadline, setting, index, seconds):
+def direct_write(start, stop, file, payload, deadline, setting, index, seconds, progress=None):
     count = 0
     first = last = None
     limit = write_budget(setting, seconds, len(payload))
@@ -41,6 +41,8 @@ def direct_write(start, stop, file, payload, deadline, setting, index, seconds):
                 if first is None:
                     first = issued
                 count += 1
+                if progress:
+                    progress(index)
                 if stop.wait(max(0.0, min(issued + interval, deadline[0]) - last)):
                     break
     finally:
