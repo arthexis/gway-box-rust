@@ -61,3 +61,25 @@ The SQLite dependency is test-only.
 [WAL readers](https://sqlite.org/wal.html#read_only_databases) ·
 [Trusted schema](https://sqlite.org/pragma.html#pragma_trusted_schema) ·
 [Immutable URI](https://sqlite.org/uri.html#uriimmutable)
+
+## Receipt and evidence limits
+
+The immutable manifest identifies the online-backup method through the
+SQLite ID list. Its enclosing job supplies the request, job ID and decision.
+A SQLite error records resource ID, linked runtime, stage, category and
+primary and extended codes when available. StructuralSignal reports an
+engine diagnostic, never independent confirmation of damage. The synthetic
+page-one changes supply independent evidence for both damage controls.
+A persistent policy restriction leaves validation unavailable. No category
+permits omission or fallback. There is no archive-only mode or boot publisher
+in this lab. Tests check Failed, archived correlation, sanitized error
+fields, no ready marker and an untouched last-good sentinel. They cannot
+certify a future boot publishing implementation.
+
+A 60 second per-resource lab budget is sampled between backup steps.
+Blocking filesystem calls can exceed it. The binding finalizes the backup
+handle on drop without exposing the finish return value. Require DONE,
+explicit successful connection closes and a fresh output check. Revisit
+finish diagnostics and metadata restoration before production use.
+The negative synthetic view registers a test-only function to prove it
+remains blocked. Capture never registers functions or loads extensions.

@@ -241,6 +241,9 @@ fn copy(
 }
 
 trait Control {
+    fn before_reopen(&self) -> fn(&Path) -> io::Result<()> {
+        |_| Ok(())
+    }
     fn databases(&self) -> &[String] {
         &[]
     }
@@ -312,9 +315,14 @@ fn transfer(
     let status = run_until(&mut cmd, || control.cancelled())?;
     for (resource, path) in rules.databases {
         let rel = path.strip_prefix("/").map_err(|_| Failure::Invalid)?;
-        sqlite::capture(&resource, &source.join(rel), &destination.join(rel), || {
-            control.cancelled()
-        })?;
+        let before_reopen = control.before_reopen();
+        sqlite::capture(
+            &resource,
+            &source.join(rel),
+            &destination.join(rel),
+            || control.cancelled(),
+            before_reopen,
+        )?;
     }
     control.stage(crate::Phase::Closing, None)?;
     if root(source)? != identity || root(destination)? != target || root(parent)? != parent_identity

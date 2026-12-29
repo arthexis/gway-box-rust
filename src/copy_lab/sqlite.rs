@@ -10,12 +10,14 @@ pub(super) enum Stage {
     Destination,
     Backup,
     Reopen,
+    Close,
     Sync,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum Reason {
     Compatibility,
-    Corrupt,
+    StructuralSignal,
+    Timeout,
     Busy,
     Invalid,
     Io,
@@ -24,6 +26,9 @@ pub(super) enum Reason {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Issue {
     pub(super) resource: String,
+    pub(super) version: String,
+    pub(super) primary: Option<i32>,
+    pub(super) extended: Option<i32>,
     pub(super) stage: Stage,
     pub(super) reason: Reason,
 }
@@ -42,12 +47,16 @@ fn classify(e: &rusqlite::Error) -> Reason {
         {
             return Reason::Compatibility;
         }
+        if e.sqlite_error_code() == Some(DatabaseCorrupt)
+            && msg == "database disk image is malformed"
+        {
+            return Reason::StructuralSignal;
+        }
         if msg.contains("malformed database schema") {
             return Reason::Invalid;
         }
     }
     match e.sqlite_error_code() {
-        Some(DatabaseCorrupt) => Reason::Corrupt,
         Some(DatabaseBusy | DatabaseLocked) => Reason::Busy,
         Some(NotADatabase) => Reason::Invalid,
         Some(SystemIoFailure | DiskFull | CannotOpen | ReadOnly) => Reason::Io,
@@ -88,16 +97,30 @@ pub(super) fn capture(
     src: &Path,
     dst: &Path,
     mut cancelled: impl FnMut() -> bool,
+    before_reopen: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), Failure> {
     use Stage::*;
+    let started = std::time::Instant::now();
     let fail = |stage, reason| {
         Failure::Sqlite(Issue {
             resource: resource.into(),
+            version: rusqlite::version().into(),
+            primary: None,
+            extended: None,
             stage,
             reason,
         })
     };
-    let sql = |stage| move |e| fail(stage, classify(&e));
+    let sql = |stage| {
+        move |e: rusqlite::Error| {
+            let mut outcome = fail(stage, classify(&e));
+            if let (Failure::Sqlite(issue), Some(code)) = (&mut outcome, e.sqlite_error()) {
+                issue.primary = Some(code.extended_code & 255);
+                issue.extended = Some(code.extended_code);
+            }
+            outcome
+        }
+    };
     let io = |stage| move |_| fail(stage, Reason::Io);
     if cancelled() {
         return Err(Failure::Cancelled(None));
@@ -128,6 +151,9 @@ pub(super) fn capture(
             if cancelled() {
                 return Err(Failure::Cancelled(None));
             }
+            if started.elapsed() >= Duration::from_secs(60) {
+                return Err(fail(Backup, Reason::Timeout));
+            }
             match backup.step(64).map_err(sql(Backup))? {
                 StepResult::Done => break,
                 StepResult::More => continue,
@@ -136,8 +162,9 @@ pub(super) fn capture(
             }
         }
     }
-    from.close().map_err(|(_, e)| sql(Snapshot)(e))?;
-    to.close().map_err(|(_, e)| sql(Destination)(e))?;
+    from.close().map_err(|(_, e)| sql(Close)(e))?;
+    to.close().map_err(|(_, e)| sql(Close)(e))?;
+    before_reopen(dst).map_err(io(Reopen))?;
     // Only this newly closed standalone output can be immutable. Never bypass source WAL.
     sidecars(dst, false).map_err(io(Reopen))?;
     let path = dst.to_str().ok_or_else(|| fail(Reopen, Reason::Invalid))?;
@@ -155,7 +182,7 @@ pub(super) fn capture(
     if schema(&check).map_err(sql(Reopen))? != count {
         return Err(fail(Reopen, Reason::Invalid));
     }
-    check.close().map_err(|(_, e)| sql(Reopen)(e))?;
+    check.close().map_err(|(_, e)| sql(Close)(e))?;
     file.sync_all().map_err(io(Sync))?;
     File::open(dst.parent().ok_or(Failure::Invalid)?)
         .and_then(|dir| dir.sync_all())
@@ -189,15 +216,21 @@ fn json_check_diagnostic_and_pinned_wal() {
         let ro = open(&src, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         assert_eq!(integrity(&ro).unwrap(), "ok");
         let mut calls = 0;
-        capture("r1", &src, dst, || {
-            calls += 1;
-            if calls == 3 {
-                writer
-                    .execute_batch("INSERT INTO t VALUES ('[]',NULL)")
-                    .unwrap();
-            }
-            false
-        })
+        capture(
+            "r1",
+            &src,
+            dst,
+            || {
+                calls += 1;
+                if calls == 3 {
+                    writer
+                        .execute_batch("INSERT INTO t VALUES ('[]',NULL)")
+                        .unwrap();
+                }
+                false
+            },
+            |_| Ok(()),
+        )
         .unwrap();
         assert!(calls >= 3);
         sidecars(dst, false).unwrap();
@@ -222,7 +255,7 @@ fn cancellation_busy_and_occupied_output_are_incomplete() {
         )
         .unwrap();
         assert!(matches!(
-            capture("r", &src, dst, || false),
+            capture("r", &src, dst, || false, |_| Ok(())),
             Err(Failure::Sqlite(Issue {
                 stage: Stage::Snapshot,
                 reason: Reason::Busy,
@@ -233,15 +266,21 @@ fn cancellation_busy_and_occupied_output_are_incomplete() {
         db.execute_batch("ROLLBACK").unwrap();
         let mut calls = 0;
         assert!(matches!(
-            capture("r", &src, dst, || {
-                calls += 1;
-                calls == 3
-            }),
+            capture(
+                "r",
+                &src,
+                dst,
+                || {
+                    calls += 1;
+                    calls == 3
+                },
+                |_| Ok(())
+            ),
             Err(Failure::Cancelled(_))
         ));
         assert!(dst.exists());
         assert!(matches!(
-            capture("r", &src, dst, || false),
+            capture("r", &src, dst, || false, |_| Ok(())),
             Err(Failure::Sqlite(Issue {
                 stage: Stage::Destination,
                 ..
@@ -266,7 +305,7 @@ fn legacy_code_alone_is_not_corruption_evidence() {
     );
     assert_eq!(
         classify(&error("database disk image is malformed")),
-        Reason::Corrupt
+        Reason::StructuralSignal
     );
 }
 
@@ -284,7 +323,7 @@ fn linked_sidecar_and_unselected_resources_fail_closed() {
         assert!(filters(dir, &p, &[], &["/db".into()]).is_err());
         symlink("unrelated", dir.join("db-wal")).unwrap();
         assert!(matches!(
-            capture("r", &src, dst, || false),
+            capture("r", &src, dst, || false, |_| Ok(())),
             Err(Failure::Sqlite(Issue {
                 stage: Stage::Snapshot,
                 ..
@@ -292,5 +331,34 @@ fn linked_sidecar_and_unselected_resources_fail_closed() {
         ));
         assert!(!dst.exists());
         assert!(!dir.join("unrelated").exists());
+    });
+}
+
+#[test]
+fn untrusted_view_never_invokes_fixture_function() {
+    super::tests::fixture(|dir, _| {
+        let path = dir.join("view");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE VIEW v AS SELECT fixture_only()")
+            .unwrap();
+        let db = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let called = std::sync::Arc::new(AtomicBool::new(false));
+        let marker = called.clone();
+        db.create_scalar_function(
+            "fixture_only",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                marker.store(true, Ordering::Release);
+                Ok(1)
+            },
+        )
+        .unwrap();
+        let error = db
+            .query_row("SELECT * FROM v", [], |r| r.get::<_, i64>(0))
+            .unwrap_err();
+        assert_eq!(classify(&error), Reason::Compatibility);
+        assert!(!called.load(Ordering::Acquire));
     });
 }

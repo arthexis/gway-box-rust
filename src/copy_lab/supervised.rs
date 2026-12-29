@@ -13,6 +13,7 @@ enum Scenario {
     Slow,
     BadOption,
     SyncError,
+    DamageOutput,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -93,6 +94,19 @@ struct Worker<'a> {
 }
 
 impl Control for Worker<'_> {
+    fn before_reopen(&self) -> fn(&Path) -> io::Result<()> {
+        if self.plan.scenario == Scenario::DamageOutput {
+            |path| {
+                use std::os::unix::fs::FileExt;
+                File::options()
+                    .write(true)
+                    .open(path)?
+                    .write_all_at(&[0xff], 100)
+            }
+        } else {
+            |_| Ok(())
+        }
+    }
     fn databases(&self) -> &[String] {
         &self.plan.databases
     }
@@ -533,9 +547,16 @@ fn completed_copy_survives_lost_ack_and_late_cancel_without_replay() {
 
 #[test]
 fn sqlite_selection_skips_raw_wal_and_withholds_incomplete_results() {
-    for corrupt in [false, true] {
+    for case in ["success", "source", "destination"] {
         fixture(|src, dst| {
-            let (s, mut i) = setup(src, Scenario::Normal);
+            let (s, mut i) = setup(
+                src,
+                if case == "destination" {
+                    Scenario::DamageOutput
+                } else {
+                    Scenario::Normal
+                },
+            );
             let mut plan = i.manifest.take().unwrap();
             plan.profile = profile(&[("/", Selection::Include)]);
             let mut writers = Vec::new();
@@ -545,7 +566,7 @@ fn sqlite_selection_skips_raw_wal_and_withholds_incomplete_results() {
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
                 let db = rusqlite::Connection::open(&file).unwrap();
                 db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x CHECK(json_valid(x))); INSERT INTO t VALUES ('{}')").unwrap();
-                if corrupt && id == "second" {
+                if case == "source" && id == "second" {
                     db.close().unwrap();
                     use std::os::unix::fs::FileExt;
                     File::options()
@@ -571,6 +592,7 @@ fn sqlite_selection_skips_raw_wal_and_withholds_incomplete_results() {
             let id = intent.receipt.job;
             s.start(intent, &|_| Ok(())).unwrap();
             let dir = src.parent().unwrap();
+            fs::write(dir.join("last-good"), b"prior").unwrap();
             let job = execute(&s, id, dir).unwrap();
             assert_eq!(
                 Supervisor::open(dir, BOOT).unwrap().status(id).unwrap(),
@@ -580,16 +602,35 @@ fn sqlite_selection_skips_raw_wal_and_withholds_incomplete_results() {
             assert!(!store.join("first.db-wal").exists());
             assert!(!store.join("first.db-shm").exists());
             assert!(store.join("first.db").is_file());
-            if corrupt {
+            assert_eq!(fs::read(dir.join("last-good")).unwrap(), b"prior");
+            assert!(!dir.join("boot-ready").exists());
+            if case != "success" {
                 assert_eq!(job.phase, Phase::Failed);
-                assert_eq!(
-                    job.outcome,
-                    Some(Outcome::Sqlite(sqlite::Issue {
-                        resource: "second".into(),
-                        stage: sqlite::Stage::Snapshot,
-                        reason: sqlite::Reason::Corrupt
-                    }))
-                );
+                let Some(Outcome::Sqlite(issue)) = job.outcome else {
+                    panic!("missing SQLite evidence")
+                };
+                let (resource, stage) = if case == "source" {
+                    ("second", sqlite::Stage::Snapshot)
+                } else {
+                    ("first", sqlite::Stage::Reopen)
+                };
+                assert_eq!(issue.resource, resource);
+                assert_eq!(issue.stage, stage);
+                assert_eq!(issue.version, rusqlite::version());
+                assert_eq!(issue.primary, Some(11));
+                assert_eq!(issue.extended, Some(11));
+                assert_eq!(issue.reason, sqlite::Reason::StructuralSignal);
+                let detail = serde_json::to_string(&issue).unwrap();
+                for private in [
+                    "store",
+                    "json_valid",
+                    "malformed",
+                    "SELECT",
+                    dir.to_str().unwrap(),
+                ] {
+                    assert!(!detail.contains(private));
+                }
+                assert!(!store.join("second.db").exists());
             } else {
                 assert_eq!(job.phase, Phase::LabCopied);
                 assert!(store.join("second.db").is_file());
