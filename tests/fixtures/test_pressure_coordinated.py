@@ -27,7 +27,8 @@ class CoverageTest(unittest.TestCase):
 
     def test_skip_and_transition_are_mixed_and_do_not_count(self):
         with patch("pressure_coordinated.Disk") as disk:
-            disk.side_effect = [SimpleNamespace(number="7:1"), SimpleNamespace(number="7:2")]
+            disk.side_effect = [SimpleNamespace(number="7:1", backing="7:0"),
+                                SimpleNamespace(number="7:2", backing="7:0")]
             sampler = Sampler([Path("source"), Path("target")], {})
         zero = (0,) * 11
         snap = ({"source": zero, "destination": zero}, {"some": 0, "full": 0},

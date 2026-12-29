@@ -86,6 +86,7 @@ class Disk:
         self.link = Path("/sys/dev/block") / self.number
         self.layer = self.link.resolve(strict=True)
         parent = self.layer.parent if (self.layer / "partition").exists() else self.layer
+        self.backing = read(parent / "dev", str.strip) or self.number
         self.seq_path = parent / "diskseq"
         self.seq = read(self.seq_path, int)
         self.sysfs_id = identity(self.layer)
@@ -96,7 +97,7 @@ class Disk:
 
     def describe(self):
         return {"dev": self.number, "layer": self.layer.name, "diskseq": self.seq,
-                "parent": self.seq_path.parent.name}
+                "parent": self.seq_path.parent.name, "parent_dev": self.backing}
 
 
 def diskstats(text):
@@ -148,7 +149,7 @@ class Sampler:
     def __init__(self, devices, groups):
         self.disks = dict(zip(("source", "destination"), map(Disk, devices), strict=True))
         self.groups = groups
-        self.numbers = {disk.number for disk in self.disks.values()}
+        self.numbers = {number for disk in self.disks.values() for number in (disk.number, disk.backing)}
         self.trace = deque(maxlen=180)
         self.cpu_ns = 0
         self.samples = 0
@@ -214,7 +215,9 @@ class Sampler:
             present.add("swap")
         fields = {"rbytes", "wbytes", "rios", "wios"}
         present.update(key for key, group in groups.items()
-                       if all(row is not None and fields <= row.keys() for row in group.values()))
+                       if all(any(group[number] is not None and fields <= group[number].keys()
+                                  for number in (disk.number, disk.backing))
+                              for disk in self.disks.values()))
         required = {*self.disks, "psi", "swap", *self.groups}
         if required <= present:
             present.add("all")
@@ -244,6 +247,7 @@ class Sampler:
         # Account for measured heap allocations in a paired run separately.
         return {"devices": {name: disk.describe() for name, disk in self.disks.items()},
                 "transitions": self.transitions,
+                "shared_backing": len({disk.backing for disk in self.disks.values()}) < len(self.disks),
                 "coverage": self.coverage.report(self.expected, names),
                 "sampled_ticks": self.samples, "trace_dropped": self.samples - len(self.trace),
                 "sampler_cpu_s": self.cpu_ns / 1e9,
