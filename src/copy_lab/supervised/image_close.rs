@@ -283,3 +283,54 @@ fn lost_closure_requires_reconciliation_and_cannot_replay() {
         assert!(super::execute(&reopened, id, dir).is_err());
     });
 }
+
+#[test]
+fn receipt_write_failure_leaves_closing_and_reconcile_without_image() {
+    fixture(|src, _| {
+        let (s, intent, path) = prepare(src);
+        let dir = path.parent().unwrap();
+        let plan = intent.manifest.clone().unwrap();
+        let id = intent.receipt.job;
+        s.start(intent.clone(), &|_| Ok(())).unwrap();
+        let (_, writer) = s.claim(id, |_| Ok(())).unwrap();
+        let pending = dir.join(".pending");
+        let error = execute(
+            &s,
+            id,
+            dir,
+            &plan,
+            plan.image.as_ref().unwrap(),
+            writer,
+            |stage, file| {
+                file.sync_all()?;
+                if stage == Stage::DirectorySync {
+                    // Both payload barriers have passed. Block the first write
+                    // of the terminal receipt without changing either input.
+                    fs::create_dir(&pending)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        let peer = Supervisor::open(dir, BOOT).unwrap();
+        let closing = peer.status(id).unwrap();
+        assert_eq!(closing.phase, Phase::Closing);
+        assert!(closing.outcome.is_none());
+        assert!(closing.destination.is_none());
+        fs::remove_dir(&pending).unwrap();
+        fs::rename(&path, dir.join("offline.img")).unwrap();
+        assert!(super::execute(&peer, id, dir).is_err());
+        assert_eq!(
+            peer.start(intent, &|_| panic!("must not queue again"))
+                .unwrap()
+                .1,
+            Launch::Existing
+        );
+        let uncertain = peer.reconcile(id).unwrap();
+        assert_eq!(uncertain.phase, Phase::Uncertain);
+        assert_eq!(peer.status(id).unwrap(), uncertain);
+        assert!(super::execute(&peer, id, dir).is_err());
+        assert!(!path.exists());
+    });
+}

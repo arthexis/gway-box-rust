@@ -209,3 +209,10 @@ the job at closure time and remains available after a pathname changes.
 The test observes sync errors and descriptor release through normal Rust
 drop. Hardware identity, flush of real volumes, checked unmount, device
 removal and physical boot remain future acceptance work.
+
+A receipt-write fault after both payload barriers preserves the existing
+Closing record. After the fault clears, reconciliation produces Uncertain
+even when the image has been taken out of its original path. Duplicate
+admission returns the original job and a worker cannot replay it. This
+test blocks creation of the pending record before rename. The supervisor's
+separate EIO tests cover failures at the later directory sync barriers.
