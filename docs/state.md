@@ -216,3 +216,27 @@ even when the image has been taken out of its original path. Duplicate
 admission returns the original job and a worker cannot replay it. This
 test blocks creation of the pending record before rename. The supervisor's
 separate EIO tests cover failures at the later directory sync barriers.
+
+## P4c physical adapter contract in the synthetic lab
+
+Run `cargo test --locked --lib media_close`. The closure routine uses
+a medium fingerprint, an attachment identity and the two mount identities.
+The adapter owns identity discovery and the binding for each operation.
+An incomplete observation is an error. A later Linux implementation
+must define the attachment identity and obtain authoritative mount and
+holder state. A reused path or the same GWay device ID is insufficient.
+
+Require the exact firmware and root mounts. Flush both, then unmount
+firmware before root. Each adapter operation checks its bound attachment
+and mount. A fresh final observation must show the same attachment, no
+mounts and no other use. For Linux this requires ordinary unmount without
+lazy or forced fallback. The first error carries its phase and stops the
+sequence. After a partial unmount or uncertain observation, use the
+existing reconciliation path.
+
+The result is evidence for the terminal updater. A future worker may
+return the archived removal result only after committing the receipt
+with the existing supervisor writer. This increment exercises the
+adapter contract with simulated observations and operations. The P4b
+fixture separately covers durable receipt ordering and replay prevention.
+Hardware identity, real flush and unmount, and physical boot remain open.
