@@ -63,3 +63,64 @@ flush each filesystem, unmount safely and publish a durable supervisor receipt
 before reporting removal readiness. P2 does not attest those steps or power
 loss recovery. Physical boot and functional restore checks remain separate
 acceptance steps. An exhaustive data comparison is optional.
+
+## P3a · Supervised fixture
+
+Only the test harness connects the controller and rsync. The existing job
+snapshot embeds an immutable request, the profile, declared Codex homes,
+expiry, test scenario, directory and source and parent device/inode pairs.
+The fixed source is `source`. The target is the bound parent plus `new`.
+The plan digest binds the request to those inputs. The created directory's
+actual identity is published before rsync starts. These are local fixture
+identities under the stable-tree assumption, unsuitable for hotplug media.
+
+Admission and phase changes use the same locked, synced publication and
+history as the simulator. The worker claims only a fresh admission on the
+same boot and checks expiry before preparation. Expiry limits starting work.
+It does not interrupt an admitted transfer. Preparing precedes mkdir, Copying
+precedes rsync and Closing precedes final checks and directory sync. A
+successful fixture archives LabCopied with exit zero. Closed remains reserved
+for media. Cancellation is cooperative. A failure or cancellation may leave
+partial data. Do not retry after loss of custody or reuse the destination.
+Reconcile by ID. No extra journal or inventory is created.
+
+On disposable CI VMs only, the final step in each native test job uses the
+existing transient command with a 30 second lab watchdog. Only manager
+submission uses sudo. The worker runs as the ordinary runner UID. A synthetic
+512 KiB file at 128 KiB/s makes the handoff observable. Check launch under
+three seconds, a live transfer after return, cancellation or completion,
+unit and cgroup collection and the reopened archived receipt. Sync failure
+uses an injected EIO in the ordinary tests. This is not a power-loss test.
+
+
+### P3a review evidence
+
+A same-revision edit that pins an inherited value changes the bound plan
+even when the effective rules are identical. The original admission remains
+intact. Cancellation before claim prevents destination creation. In the
+opposite ordering, a completed transfer followed by a lost acknowledgement
+returns its archived result on retry. Late cancellation and delivery cannot
+recreate the destination even if its original name becomes available again.
+The receipt describes that past transfer, not current destination health.
+
+The CI participant checks its real, effective, saved and filesystem UIDs
+against the non-root fixture owner. While rsync is active, the controller
+checks the stored destination identity against the actual directory and
+checks its owner. Only the synthetic submission needs existing sudo access.
+The laboratory does not open or diagnose SQLite databases.
+
+### Future restore acceptance
+
+Use the disposable linked-repository cases in
+[Box PR #106](https://github.com/arthexis/gway-box/pull/106) as acceptance
+criteria. This gate is outside P3a. Select a worktree and a Markdown file
+inside an otherwise excluded Codex home. Keep operational history and
+credentials excluded. Include a local commit, staged and unstaged edits,
+and an untracked file. Exercise external Git metadata and an alternate
+object store that supplies a required object.
+
+Make the original tree and its external stores inaccessible before testing
+the restored copy. Check the exact HEAD, object integrity, index, both
+diffs, untracked bytes and the document. The negative control must fail
+restore acceptance when required metadata or alternate objects are omitted,
+even after rsync exits zero. A copied .git pointer alone is insufficient.

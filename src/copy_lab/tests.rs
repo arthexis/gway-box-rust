@@ -6,7 +6,7 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 
-fn profile(selectors: &[(&str, Selection)]) -> Profile {
+pub(super) fn profile(selectors: &[(&str, Selection)]) -> Profile {
     let rules = selectors
         .iter()
         .map(|(name, selection)| {
@@ -32,7 +32,7 @@ fn profile(selectors: &[(&str, Selection)]) -> Profile {
     }
 }
 
-fn fixture(test: impl FnOnce(&Path, &Path)) {
+pub(super) fn fixture(test: impl FnOnce(&Path, &Path)) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "box-copy-{}-{}",
