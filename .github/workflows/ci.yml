@@ -99,3 +99,17 @@ jobs:
             "$harness" --ignored --exact copy_lab::media_close::linux::kernel_sync_and_unmount |
             tee "$RUNNER_TEMP/media-close.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/media-close.log"
+      - name: Verify supervised loop closure on real FAT32 and ext4
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          harness=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -er 'select(.executable != null) | .executable')
+          sudo -n test -c /dev/loop-control || sudo -n modprobe loop
+          sudo -n python3 -E -s tests/fixtures/loop_close.py "$harness" |
+            tee "$RUNNER_TEMP/loop-close.log"
+          grep -Fx 'loop success: LabMediaClosed' "$RUNNER_TEMP/loop-close.log"
+          for case in busy replace reuse; do
+            grep -Fx "loop $case: Failed" "$RUNNER_TEMP/loop-close.log"
+          done

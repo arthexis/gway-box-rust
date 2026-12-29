@@ -1,4 +1,5 @@
 //! Real kernel operations for two tmpfs mounts in a private test namespace.
+mod loop_image;
 use super::*;
 use rustix::{
     fs::syncfs,
@@ -16,6 +17,7 @@ struct LinuxFixture {
     devices: [u64; 2],
     parent: (u64, u64),
     namespace: u64,
+    backing: Option<loop_image::Backing>,
 }
 
 fn invalid() -> io::Error {
@@ -35,12 +37,17 @@ impl LinuxFixture {
                 c"size=1m",
             )?;
         }
-        let parent = dir.metadata()?;
+        Self::from_mounts(paths, None)
+    }
+
+    fn from_mounts(paths: [PathBuf; 2], backing: Option<loop_image::Backing>) -> io::Result<Self> {
+        let parent = paths[0].parent().ok_or_else(invalid)?.metadata()?;
         Ok(Self {
             devices: [paths[0].metadata()?.dev(), paths[1].metadata()?.dev()],
             paths,
             parent: (parent.dev(), parent.ino()),
             namespace: fs::metadata("/proc/self/ns/mnt")?.ino(),
+            backing,
         })
     }
 
@@ -91,12 +98,18 @@ impl Adapter for LinuxFixture {
                 }
             }
         }
-        let medium = MediaFingerprint(
-            Sha256::digest(serde_json::to_vec(&(self.parent, self.devices))?).into(),
-        );
+        let (medium, attachment) = match &self.backing {
+            Some(backing) => backing.observe()?,
+            None => (
+                MediaFingerprint(
+                    Sha256::digest(serde_json::to_vec(&(self.parent, self.devices))?).into(),
+                ),
+                namespace,
+            ),
+        };
         Ok(Observed {
             medium,
-            attachment: namespace,
+            attachment,
             mounts,
             other_use,
         })
