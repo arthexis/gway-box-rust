@@ -522,3 +522,188 @@ fn reject_partial_page_and_same_length_version_loss() {
         });
     }
 }
+
+#[test]
+fn json_extract_index_may_block_even_read_only_validation() {
+    super::tests::fixture(|dir, dst| {
+        let src = dir.join("archive.db");
+        let maker = Connection::open(&src).unwrap();
+        maker
+            .execute_batch(
+                r#"CREATE TABLE t(payload TEXT);
+            CREATE INDEX by_key ON t(json_extract(payload,'$.k'));
+            INSERT INTO t VALUES ('{"k":42}');"#,
+            )
+            .unwrap();
+        maker.close().unwrap();
+        let ro = open(&src, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let integrity = ro.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0));
+        println!(
+            "SQLite {} read-only expression index: {integrity:?}",
+            rusqlite::version()
+        );
+        drop(ro);
+
+        // Pin both known laboratory results while retaining capability-based
+        // checks for other linked versions.
+        if rusqlite::version_number() == 3_046_001 {
+            assert!(matches!(&integrity, Ok(result) if result == "ok"));
+        }
+        let validated = integrity.is_ok();
+        if let Err(error) = integrity {
+            assert_eq!(classify(&error), Reason::Compatibility);
+            if rusqlite::version_number() == 3_040_001 {
+                assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt));
+            }
+            assert!(matches!(
+                capture("expression-index", &src, dst, || false, |_| Ok(())),
+                Err(Failure::Sqlite(Issue { resource, stage: Stage::Snapshot, reason: Reason::Compatibility, .. }))
+                    if resource == "expression-index"
+            ));
+            assert!(!dst.exists());
+        } else {
+            assert_ne!(rusqlite::version_number(), 3_040_001);
+            assert_eq!(integrity.unwrap(), "ok");
+            capture("expression-index", &src, dst, || false, |_| Ok(())).unwrap();
+            let copy = open(dst, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let result: String = copy
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(result, "ok");
+            let value: i64 = copy
+                .query_row(
+                    "SELECT json_extract(payload,'$.k') FROM t INDEXED BY by_key",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(value, 42);
+        }
+
+        // The fixture itself owns the only writer. It closed before this check
+        // and stays closed during the transfer. Absence of sidecars alone is
+        // insufficient evidence for applying this route to operational data.
+        sidecars(&src, false).unwrap();
+        let output = dst.with_file_name("files");
+        super::copy(
+            dir,
+            &output,
+            &super::tests::profile(&[("/archive.db", Selection::Include)]),
+            &[],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let archive = output.join("archive.db");
+        assert_eq!(fs::read(&archive).unwrap(), fs::read(&src).unwrap());
+        sidecars(&archive, false).unwrap();
+        let restored = open(&archive, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let result = restored.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0));
+        if validated {
+            assert_eq!(result.unwrap(), "ok");
+        } else {
+            // Successful transport cannot turn an unavailable validation
+            // into a positive semantic result under the same runtime.
+            assert_eq!(classify(&result.unwrap_err()), Reason::Compatibility);
+        }
+    });
+}
+
+#[test]
+fn active_wal_is_ineligible_for_archived_file_route() {
+    super::tests::fixture(|dir, dst| {
+        let src = dir.join("live.db");
+        let writer = Connection::open(&src).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (42);")
+            .unwrap();
+        assert!(sidecars(&src, false).is_err());
+        capture("wal", &src, dst, || false, |_| Ok(())).unwrap();
+        sidecars(dst, false).unwrap();
+        let copy = open(dst, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let row: i64 = copy.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(row, 42);
+        assert!(dir.join("live.db-wal").exists());
+    });
+}
+
+#[test]
+#[ignore = "manual timing of synthetic families"]
+fn compare_archived_sqlite_copy_cost() {
+    use super::tests::{fixture, profile};
+    use std::time::Instant;
+
+    fixture(|src, dst| {
+        const FAMILIES: u32 = 32;
+        let dbs = src.join("databases");
+        let files = src.join("ordinary");
+        fs::create_dir(&dbs).unwrap();
+        fs::create_dir(&files).unwrap();
+        for n in 0..FAMILIES {
+            let path = dbs.join(format!("{n}.db"));
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (randomblob(262144));")
+                .unwrap();
+            db.close().unwrap();
+            fs::copy(&path, files.join(format!("{n}.bin"))).unwrap();
+        }
+        let bytes: u64 = fs::read_dir(&dbs)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        let cancel = AtomicBool::new(false);
+        for method in ["ordinary rsync", "archive rsync", "SQLite backup API"] {
+            let start = Instant::now();
+            match method {
+                "ordinary rsync" | "archive rsync" => {
+                    let folder = if method == "ordinary rsync" {
+                        "/ordinary"
+                    } else {
+                        "/databases"
+                    };
+                    if method == "archive rsync" {
+                        for n in 0..FAMILIES {
+                            sidecars(&dbs.join(format!("{n}.db")), false).unwrap();
+                        }
+                    }
+                    let target = dst.with_file_name(if method == "ordinary rsync" {
+                        "files"
+                    } else {
+                        "archive"
+                    });
+                    super::copy(
+                        src,
+                        &target,
+                        &profile(&[(folder, Selection::Include)]),
+                        &[],
+                        &cancel,
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    fs::create_dir(dst).unwrap();
+                    for n in 0..FAMILIES {
+                        let file = format!("{n}.db");
+                        capture(
+                            &file,
+                            &dbs.join(&file),
+                            &dst.join(&file),
+                            || false,
+                            |_| Ok(()),
+                        )
+                        .unwrap();
+                    }
+                    File::open(dst.parent().unwrap())
+                        .unwrap()
+                        .sync_all()
+                        .unwrap();
+                }
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "SQLite {} | {method} | {FAMILIES} families | {bytes} bytes | {ms:.2} ms | {:.2} ms/family",
+                rusqlite::version(),
+                ms / f64::from(FAMILIES)
+            );
+        }
+    });
+}
