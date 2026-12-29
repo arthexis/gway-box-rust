@@ -486,6 +486,26 @@ fn audit_operating_group() {
             .success()
     );
     assert!(!read_as(reader, group, "/usr/bin/touch").status.success());
+    let write_as_reader = |target: &Path| {
+        Command::new("/usr/bin/setpriv")
+            .args([
+                "--reuid",
+                &reader.to_string(),
+                "--regid",
+                &group.to_string(),
+                "--clear-groups",
+                "/usr/bin/tee",
+            ])
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert!(!write_as_reader(&report).status.success());
+    let unexpected = reports.join("reader-created.json");
+    assert!(!write_as_reader(&unexpected).status.success());
+    assert!(!unexpected.exists());
+    assert_eq!(fs::read(&report).unwrap(), allowed.stdout);
     let attempt = Command::new("/usr/bin/setpriv")
         .args([
             "--reuid",
@@ -507,6 +527,11 @@ fn audit_operating_group() {
         AuditPlan::decode(&final_bytes, id).unwrap().phase,
         Phase::Simulated
     );
+    let alias = reports.join("extra-link.json");
+    fs::hard_link(&report, &alias).unwrap();
+    assert!(supervisor.export_audit(id, &audit).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), final_bytes);
+    fs::remove_file(&alias).unwrap();
     let saved = reports.join("saved.json");
     fs::rename(&report, &saved).unwrap();
     symlink(&saved, &report).unwrap();

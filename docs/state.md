@@ -247,3 +247,9 @@ queues work or changes private job state.
 CI exercises permission checks with separate Unix identities on disposable
 runners. Installation and selection of the report directory remain the
 responsibility of the authorized administrative caller.
+
+The report reflects the job at export time. Readers checking the digest
+and job ID do not establish that the phase is still current. The
+permission fixture also checks that the reader cannot open the report for
+writing or create a new directory entry, and that an existing report
+with a second hard link is rejected without changing its contents.
