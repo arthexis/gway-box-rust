@@ -109,18 +109,39 @@ checks the stored destination identity against the actual directory and
 checks its owner. Only the synthetic submission needs existing sudo access.
 The P3a handoff fixture has no databases. See the separate [SQLite lab](sqlite.md).
 
-### Future restore acceptance
+### P3c · Linked Git restore acceptance
 
-Use the disposable linked-repository cases in
-[Box PR #106](https://github.com/arthexis/gway-box/pull/106) as acceptance
-criteria. This gate is outside P3a. Select a worktree and a Markdown file
-inside an otherwise excluded Codex home. Keep operational history and
-credentials excluded. Include a local commit, staged and unstaged edits,
-and an untracked file. Exercise external Git metadata and an alternate
-object store that supplies a required object.
+Run `cargo test --locked --lib git_restore` with Git and rsync. The
+[linked-repository scenario](https://github.com/arthexis/gway-box/pull/106)
+uses a quiet synthetic worktree under an excluded Codex home, an explicitly
+selected document, a shared Git directory outside that home and a separate
+object pool. Select each required tree explicitly in the effective profile.
+A Git pointer never grants permission to include a new path. Review common
+metadata and object stores for other projects, private configuration and
+unrelated objects before any wider use.
 
-Make the original tree and its external stores inaccessible before testing
-the restored copy. Check the exact HEAD, object integrity, index, both
-diffs, untracked bytes and the document. The negative control must fail
-restore acceptance when required metadata or alternate objects are omitted,
-even after rsync exits zero. A copied .git pointer alone is insufficient.
+The test makes one ordinary transfer per candidate and removes the synthetic
+source before checking any restored tree. Each candidate takes the same
+absolute path, as on a restored root with unchanged paths. Git runs only on
+the known fixtures with hooks disabled, an isolated configuration and local
+file transport. The ordinary copy path invokes no Git commands.
+
+| Candidate after successful rsync | Restore check |
+| --- | --- |
+| Worktree and pool without common metadata | HEAD lookup fails |
+| Worktree and common metadata without pool | HEAD matches but the parent commit and full fsck fail |
+| All three and the document | Full fsck, parent commit, HEAD, worktree list, staged index, both diffs, working files, untracked bytes, mode, symlink and document match |
+
+The full object scan belongs only to this restore test. Operational Codex
+credentials and history stay excluded in every candidate. This fixture
+covers the linked worktree, not the main checkout's working files.
+Relocation, active writers, submodules, LFS and arbitrary alternate chains
+remain untested. LabCopied continues to describe transfer alone.
+
+Both native CI jobs also run the named POSIX access ACL fixture separately
+as the runner user. On a Linux temporary filesystem supporting POSIX ACLs,
+run `cargo test --locked --lib copy_lab::tests::named_acl_round_trip -- --ignored --exact`.
+The fixture compares the complete access ACL, including a named entry for
+the current UID, a group entry with zero rights and a read mask. It proves
+preservation beyond mode bits. Other owners, default ACL inheritance and
+privileged metadata remain separate acceptance work.
