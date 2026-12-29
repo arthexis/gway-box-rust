@@ -15,10 +15,13 @@ import time
 class Load:
     writers: int
     mib_per_second: int
+    pattern: str = "steady"
 
     def __post_init__(self):
         if self.writers not in (1, 12) or self.mib_per_second not in (8, 16, 32, 64):
             raise ValueError("unsupported calibration setting")
+        if self.pattern not in ("steady", "burst") or self.pattern == "burst" and self.mib_per_second != 32:
+            raise ValueError("unsupported writer pattern")
 
 
 def write_budget(setting, seconds, size):
@@ -27,11 +30,19 @@ def write_budget(setting, seconds, size):
     return int(seconds * setting.mib_per_second * 2**20 // size // setting.writers)
 
 
+def burst_wait(elapsed):
+    # Four seconds at up to 64 MiB/s, followed by four idle seconds.
+    phase = (elapsed + 4.0) % 8.0
+    return 8.0 - phase if phase >= 4.0 else 0.0
+
+
 def direct_write(start, stop, file, payload, deadline, setting, index, seconds, progress=None):
     count = 0
     first = last = None
     limit = write_budget(setting, seconds, len(payload))
     interval = len(payload) * setting.writers / (setting.mib_per_second * 2**20)
+    if setting.pattern == "burst":
+        interval /= 2
     fd = os.open(file, os.O_WRONLY | os.O_DIRECT | os.O_NOFOLLOW)
     try:
         with mmap.mmap(-1, len(payload)) as aligned:
@@ -39,6 +50,11 @@ def direct_write(start, stop, file, payload, deadline, setting, index, seconds, 
             start.wait()
             while count < limit and time.monotonic() < deadline[0] and not stop.is_set():
                 issued = time.monotonic()
+                if setting.pattern == "burst":
+                    idle = burst_wait(issued - (deadline[0] - seconds))
+                    if idle:
+                        stop.wait(min(idle, max(0.0, deadline[0] - issued)))
+                        continue
                 if os.pwrite(fd, aligned, index * len(payload)) != len(payload):
                     raise RuntimeError("short direct write")
                 os.fdatasync(fd)
@@ -125,8 +141,9 @@ def scoped_writer():
     parser.add_argument("fixture", type=Path)
     for name in ("writers", "cap", "seconds", "pause_start", "pause_end"):
         parser.add_argument(name, type=int)
+    parser.add_argument("--pattern", choices=("steady", "burst"), default="steady")
     args = parser.parse_args()
-    setting = Load(args.writers, args.cap)
+    setting = Load(args.writers, args.cap, args.pattern)
     with args.fixture.open("rb") as stream:
         payload = stream.read(128 * 1024)
     write_budget(setting, args.seconds, len(payload))
