@@ -184,7 +184,7 @@ def verify_epoch(writer, expected):
 
 
 def trial(box, devices, sequence, source, destination, expected, payload, policy, seconds, load=None,
-          coordinated=False, sampler=None):
+          coordinated=False, sampler=None, pause=(5, 9)):
     target = destination / "output"
     stress = destination / "stress"
     probe = destination / "probe"
@@ -233,7 +233,8 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                 deadline[0] = start + (seconds or LOAD_SECONDS)
                 telemetry_cpu = child_cpu_seconds()
                 if sampler:
-                    sampler.start(start, (("copy_before", 5), ("pause", 9), ("copy_after", 15)))
+                    sampler.start(start, (("copy_before", pause[0]), ("pause", pause[1]),
+                                          ("copy_after", seconds)))
                 starts.set()
                 while (seconds or copied < PAYLOAD_BYTES) and time.monotonic() < stop_at:
                     sample_start = time.monotonic()
@@ -243,6 +244,8 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                         telemetry_wall += time.monotonic() - sample_start
                         telemetry_window += observed
                         if time.monotonic() >= stop_at:
+                            if sampler:
+                                sampler.tick(time.monotonic())
                             break
                         sampled += 1
                         if (all(row["iowait_pct"] is not None for row in observation["logical_cpus"])
@@ -264,7 +267,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                         budget = 8
                     now = time.monotonic()
                     if coordinated:
-                        holding = start + 5 <= now < start + 9
+                        holding = start + pause[0] <= now < start + pause[1]
                         if holding != paused_before:
                             paused_before = holding
                             if holding:
@@ -452,6 +455,15 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrat
                     if not all(row["load"]["per_writer_writes"]) or row["calibration"]["complete_window_s"] <= 0:
                         raise RuntimeError("calibration smoke did not exercise its writers and telemetry")
                     print(json.dumps({"calibration_smoke": row}, sort_keys=True), flush=True)
+                row = trial(box, devices, sequence, source, target_mount, expected,
+                            payload[:128*1024], "reference", 4, Load(1, 16),
+                            coordinated=True, sampler=Sampler(devices, cgroups(())), pause=(1, 3))
+                require_reference(row)
+                coordinated_result = row["coordinated"]
+                if (not all(coordinated_result["writers_during_pause"])
+                        or coordinated_result["measurement"]["sampled_ticks"] < 2):
+                    raise RuntimeError("coordinated smoke missed the writer or sampler")
+                print(json.dumps({"coordinated_smoke": row}, sort_keys=True), flush=True)
             if seconds:
                 summary = summarize(all_results)
                 print(json.dumps({"summary": summary}, sort_keys=True), flush=True)
