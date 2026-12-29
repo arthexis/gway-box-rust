@@ -76,6 +76,10 @@ impl Supervisor {
     fn lock(&self) -> io::Result<File> {
         let dir = File::open(&self.root)?;
         dir.lock()?;
+        // A previous writer may have renamed a synced file but failed to
+        // sync its directory. Fence every observer (including duplicates and
+        // workers) before trusting the visible namespace under this lock.
+        dir.sync_all()?;
         Ok(dir)
     }
 

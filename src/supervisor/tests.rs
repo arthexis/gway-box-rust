@@ -314,3 +314,117 @@ fn separate_process_cannot_claim_or_reconcile_a_live_worker() {
         assert_eq!(result.phase, Phase::Cancelled);
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn visible_rename_needs_a_successful_directory_barrier() {
+    use std::process::Command;
+    const CASE: &str = "BOX_DIRECTORY_FAULT_CASE";
+    let request = intent("sync");
+    let id = request.receipt.job;
+    if let Ok(case) = std::env::var(CASE) {
+        let root = std::env::current_dir().unwrap();
+        let s = Supervisor::open(&root, BOOT).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let manager = |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let admission = s.start(request.clone(), &manager);
+        let error = match case.as_str() {
+            "admit" => admission.unwrap_err(),
+            _ => {
+                admission.unwrap();
+                match case.as_str() {
+                    "cancel" | "archive" => s.cancel(id),
+                    "claim" | "finish" => s.simulate(id),
+                    "reconcile" => s.reconcile(id),
+                    _ => unreachable!(),
+                }
+                .unwrap_err()
+            }
+        };
+        assert_eq!(error.raw_os_error(), Some(5));
+        // The rename really happened. No public operation may trust it yet.
+        let visible = if case == "archive" {
+            s.history(id)
+        } else {
+            root.join("active.json")
+        };
+        assert!(visible.exists());
+        let reopened = Supervisor::open(&root, BOOT).unwrap();
+        for err in [
+            reopened.status(id).unwrap_err(),
+            reopened.start(request, &manager).unwrap_err(),
+            reopened.start(intent("different"), &manager).unwrap_err(),
+            reopened.cancel(id).unwrap_err(),
+            reopened.simulate(id).unwrap_err(),
+            reopened.reconcile(id).unwrap_err(),
+        ] {
+            assert_eq!(err.raw_os_error(), Some(5));
+        }
+        assert_eq!(calls.get(), usize::from(case != "admit"));
+        return;
+    }
+    fixture(|build| {
+        let shim = build.root.join("fault.so");
+        assert!(
+            Command::new("cc")
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-Wall",
+                    "-Werror",
+                    "src/supervisor/fsync_fault.c",
+                    "-o"
+                ])
+                .arg(&shim)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (case, file, dir, expected) in [
+            ("admit", 1, 1, Phase::Admitted),
+            ("cancel", 2, 1, Phase::Cancelled),
+            ("archive", 2, 2, Phase::Cancelled),
+            ("claim", 2, 1, Phase::Inspecting),
+            ("finish", 3, 1, Phase::Simulated),
+            ("reconcile", 2, 1, Phase::Failed),
+        ] {
+            fixture(|s| {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "supervisor::tests::visible_rename_needs_a_successful_directory_barrier",
+                    ])
+                    .current_dir(&s.root)
+                    .env(CASE, case)
+                    .env("LD_PRELOAD", &shim)
+                    .env("BOX_FILE_NUMBER", file.to_string())
+                    .env("BOX_DIR_NUMBER", dir.to_string())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                // The parent has no fault injection. Confirmation never requeues the job.
+                assert_eq!(s.status(id).unwrap().phase, expected);
+                assert_eq!(
+                    s.start(request.clone(), &|_| panic!()).unwrap().1,
+                    Launch::Existing
+                );
+                if !expected.terminal() {
+                    assert_eq!(
+                        s.start(intent("different"), &|_| panic!())
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::ResourceBusy
+                    );
+                    assert_eq!(s.reconcile(id).unwrap().phase, Phase::Failed);
+                }
+            })
+        }
+    });
+}

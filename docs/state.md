@@ -72,7 +72,7 @@ record and a partial private temporary file. A subsequent admission must
 archive the old result first. This tests a filesystem layout after a cut,
 without simulating a real power loss.
 
-### Open durability finding
+### Directory durability and regression coverage
 
 In a separate Linux fault test a fake manager returned immediately. A
 test-only linker wrapper returned EIO from directory fsync after rename
@@ -89,6 +89,24 @@ and duplicate returns did not re-establish that boundary. Keep the job
 fenced and surface uncertainty or an error until persistence is established.
 Never submit again to repair a missing acknowledgement. A failure syncing
 the archive rename is distinct when terminal active state was already synced.
+
+The supervisor now syncs the locked directory before every transaction,
+including status, duplicate lookup, cancellation and worker claim. The
+payload file was synced before rename. The additional directory barrier
+confirms the currently visible names under the same lock. If it fails, the
+operation returns the I/O error before reading, changing state or queueing.
+A later successful barrier allows the visible record to be read. Admitted
+still says nothing about submission. A duplicate never queues a worker.
+Use explicit reconciliation for an abandoned reservation.
+
+The Linux test compiles a test-only C shim and injects persistent EIO in
+a child after the selected file and directory sync boundaries. It covers
+admission, cancellation, archival, worker claim, completion and reconciliation.
+A separate process without the fault checks recovery. The extra sync costs
+one directory barrier per supervisor transaction, never one per payload
+file. This assumes a functioning local filesystem with intact, previously
+synced file contents. It does not prove power-loss survival, repair lost
+writes or establish storage health after a real device failure.
 
 ## Planned sequence
 
