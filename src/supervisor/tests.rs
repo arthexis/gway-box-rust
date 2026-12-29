@@ -431,3 +431,118 @@ fn visible_rename_needs_a_successful_directory_barrier() {
 }
 
 mod systemd_lab;
+
+#[test]
+#[ignore = "requires root and fixture identities on disposable Linux CI"]
+fn audit_operating_group() {
+    use crate::audit::{AuditDirectory, AuditPlan};
+    use std::{env, os::unix::fs::symlink, process::Command};
+
+    let variable = |name| env::var(name).unwrap().parse::<u32>().unwrap();
+    let reader = variable("BOX_TEST_READER_UID");
+    let group = variable("BOX_TEST_READER_GID");
+    let outsider = variable("BOX_TEST_OUTSIDER_UID");
+    let outside_group = variable("BOX_TEST_OUTSIDER_GID");
+    assert!(reader != 0 && outsider != 0 && reader != outsider);
+    assert!(group != 0 && outside_group != 0 && group != outside_group);
+
+    let parent = PathBuf::from(env::var_os("BOX_TEST_AUDIT_PARENT").unwrap());
+    let state = parent.join("state");
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let reports = parent.join("reports");
+    fs::create_dir(&reports).unwrap();
+    rustix::fs::chown(&reports, None, Some(rustix::fs::Gid::from_raw(group))).unwrap();
+    fs::set_permissions(&reports, fs::Permissions::from_mode(0o2750)).unwrap();
+
+    let supervisor = Supervisor::open(&state, BOOT).unwrap();
+    let intent = intent("audit-fixture");
+    let id = intent.receipt.job;
+    let audit = AuditDirectory::open(&reports).unwrap();
+    supervisor.start(intent.clone(), &|_| Ok(())).unwrap();
+    supervisor.export_audit(id, &audit).unwrap();
+    let report = reports.join(format!("{}.json", id.hex()));
+    let read_as = |uid: u32, gid: u32, command: &str| {
+        Command::new("/usr/bin/setpriv")
+            .args([
+                "--reuid",
+                &uid.to_string(),
+                "--regid",
+                &gid.to_string(),
+                "--clear-groups",
+            ])
+            .arg(command)
+            .arg(&report)
+            .output()
+            .unwrap()
+    };
+    let allowed = read_as(reader, group, "/usr/bin/cat");
+    assert!(allowed.status.success(), "{:?}", allowed.stderr);
+    let first = AuditPlan::decode(&allowed.stdout, id).unwrap();
+    assert_eq!(first.plan_digest, intent.plan_digest);
+    assert_eq!(first.phase, Phase::Admitted);
+    assert!(
+        !read_as(outsider, outside_group, "/usr/bin/cat")
+            .status
+            .success()
+    );
+    assert!(!read_as(reader, group, "/usr/bin/touch").status.success());
+    let write_as_reader = |target: &Path| {
+        Command::new("/usr/bin/setpriv")
+            .args([
+                "--reuid",
+                &reader.to_string(),
+                "--regid",
+                &group.to_string(),
+                "--clear-groups",
+                "/usr/bin/tee",
+            ])
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert!(!write_as_reader(&report).status.success());
+    let unexpected = reports.join("reader-created.json");
+    assert!(!write_as_reader(&unexpected).status.success());
+    assert!(!unexpected.exists());
+    assert_eq!(fs::read(&report).unwrap(), allowed.stdout);
+    let attempt = Command::new("/usr/bin/setpriv")
+        .args([
+            "--reuid",
+            &reader.to_string(),
+            "--regid",
+            &group.to_string(),
+            "--clear-groups",
+            "/usr/bin/rm",
+        ])
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert!(!attempt.status.success());
+
+    supervisor.simulate(id).unwrap();
+    supervisor.export_audit(id, &audit).unwrap();
+    let final_bytes = fs::read(&report).unwrap();
+    assert_eq!(
+        AuditPlan::decode(&final_bytes, id).unwrap().phase,
+        Phase::Simulated
+    );
+    let alias = reports.join("extra-link.json");
+    fs::hard_link(&report, &alias).unwrap();
+    assert!(supervisor.export_audit(id, &audit).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), final_bytes);
+    fs::remove_file(&alias).unwrap();
+    let saved = reports.join("saved.json");
+    fs::rename(&report, &saved).unwrap();
+    symlink(&saved, &report).unwrap();
+    assert!(supervisor.export_audit(id, &audit).is_err());
+    assert_eq!(fs::read(&saved).unwrap(), final_bytes);
+    fs::remove_file(&report).unwrap();
+
+    let displaced = parent.join("displaced");
+    fs::rename(&reports, &displaced).unwrap();
+    symlink(&displaced, &reports).unwrap();
+    assert!(AuditDirectory::open(&reports).is_err());
+    assert!(supervisor.export_audit(id, &audit).is_err());
+    assert!(!displaced.join(format!("{}.json", id.hex())).exists());
+}

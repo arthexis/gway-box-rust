@@ -1,6 +1,7 @@
 //! Local recovery contracts. The only worker is a simulation without media access.
 use serde::{Deserialize, Serialize};
 
+pub mod audit;
 pub mod profile;
 pub mod supervisor;
 pub mod systemd;

@@ -215,6 +215,13 @@ impl Supervisor {
         Ok((receipt, launch))
     }
 
+    /// Export an existing admission through the installation's read-only audit directory.
+    pub fn export_audit(&self, id: JobId, audit: &crate::audit::AuditDirectory) -> io::Result<()> {
+        let _dir = self.lock()?;
+        let job = self.lookup(id)?.ok_or(ErrorKind::NotFound)?;
+        audit.publish(&job)
+    }
+
     pub fn status(&self, id: JobId) -> io::Result<Job> {
         let _dir = self.lock()?;
         self.lookup(id)?.ok_or_else(|| ErrorKind::NotFound.into())
