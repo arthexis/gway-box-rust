@@ -21,6 +21,19 @@ def attached_image(sysfs, image, expected):
         raise RuntimeError("loop backing inode changed")
 
 
+def wait_detached(sysfs, image):
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        try:
+            current = (sysfs / "loop/backing_file").read_text().rstrip("\n")
+        except FileNotFoundError:
+            return
+        if current != str(image):
+            raise RuntimeError("loop was rebound while waiting for detach")
+        time.sleep(0.05)
+    raise RuntimeError("loop detach did not complete")
+
+
 def wait_partitions(node):
     until = time.monotonic() + 10
     paths = [Path(f"{node}p{index}") for index in (1, 2)]
@@ -45,7 +58,11 @@ def test(harness, image, case):
         if case == "reuse":
             run("losetup", "--detach", node)
             sequence = None
-            run("losetup", "--partscan", node, image)
+            wait_detached(sysfs, image)
+            try:
+                run("losetup", "--partscan", node, image)
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(f"loop reattach failed: {exc.stderr.decode(errors='replace').strip()}") from exc
             attached_image(sysfs, image, expected)
             sequence = (sysfs / "diskseq").read_text().strip()
             if sequence == old:
