@@ -174,3 +174,14 @@ an occupied destination. Later mutation can invalidate the current check
 while the historical receipt remains unchanged. These checks cover only the
 two named files in a private, quiescent fixture. There is no partition,
 FAT or boot reference handling, unmount, removal signal or physical test.
+
+The negative ownership controls vary the expected UID and GID separately
+in a newly bound plan without changing any account or file ownership.
+A mismatch fails publication. The sync fault checks the recorded I/O
+error at the transfer barrier. It does not simulate power loss.
+Rechecking an archived result requires no source tree. An extra hard link
+invalidates the current check even with identical bytes and permissions.
+Removing that link restores a successful check without republishing.
+Destination identity here is the pair of device and inode numbers under
+quiescent custody. This does not establish permanent media identity or
+protect against concurrent path changes or inode reuse.

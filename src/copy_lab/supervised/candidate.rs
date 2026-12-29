@@ -202,9 +202,63 @@ fn incomplete_or_cancelled_candidates_never_publish() {
                     _ => Phase::Failed,
                 }
             );
+            if case == "sync" {
+                assert_eq!(result.outcome, Some(Outcome::Io(Some(5))));
+            }
             let reopened = Supervisor::open(dir, BOOT).unwrap();
             assert!(verify(&reopened, id).is_err());
             assert_eq!(reopened.status(id).unwrap(), result);
         })
     }
+}
+
+#[test]
+fn mismatched_owner_or_group_prevents_publication() {
+    for owner in [true, false] {
+        fixture(|src, _| {
+            let dir = src.parent().unwrap();
+            let (s, intent) = prepare(src, Scenario::Normal);
+            let mut plan = intent.manifest.unwrap();
+            // Change only the expected value. No chown or elevated privileges.
+            let parts = &mut plan.candidate.as_mut().unwrap().0;
+            if owner {
+                parts[0].uid ^= 1;
+            } else {
+                parts[1].gid ^= 1;
+            }
+            let changed = plan.bind(intent.receipt.request, BOOT).unwrap();
+            assert_ne!(changed.plan_digest, intent.plan_digest);
+            let id = changed.receipt.job;
+            s.start(changed, &|_| Ok(())).unwrap();
+            let job = execute(&s, id, dir).unwrap();
+            assert!(job.destination.is_some());
+            assert_eq!(job.phase, Phase::Failed);
+            assert_eq!(job.outcome, Some(Outcome::Invalid));
+            let peer = Supervisor::open(dir, BOOT).unwrap();
+            assert_eq!(peer.status(id).unwrap(), job);
+            assert!(verify(&peer, id).is_err());
+        });
+    }
+}
+
+#[test]
+fn verification_needs_no_source_and_rejects_extra_links() {
+    fixture(|src, dst| {
+        let dir = src.parent().unwrap();
+        let (s, intent) = prepare(src, Scenario::Normal);
+        let id = intent.receipt.job;
+        s.start(intent, &|_| Ok(())).unwrap();
+        let published = execute(&s, id, dir).unwrap();
+        assert_eq!(published.phase, Phase::LabPublished);
+        fs::rename(src, dir.join("offline")).unwrap();
+        let peer = Supervisor::open(dir, BOOT).unwrap();
+        verify(&peer, id).unwrap();
+        let alias = dir.join("alias");
+        fs::hard_link(dst.join("firmware/settings"), &alias).unwrap();
+        assert!(verify(&peer, id).is_err());
+        assert_eq!(peer.cancel(id).unwrap(), published);
+        fs::remove_file(alias).unwrap();
+        verify(&peer, id).unwrap();
+        assert_eq!(peer.status(id).unwrap(), published);
+    });
 }
