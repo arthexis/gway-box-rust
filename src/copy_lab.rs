@@ -350,6 +350,7 @@ fn transfer(
 }
 
 mod git_restore;
+mod media_close;
 mod sqlite;
 mod supervised;
 pub(crate) use supervised::{Manifest, Outcome};
