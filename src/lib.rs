@@ -81,3 +81,7 @@ impl Job {
         }
     }
 }
+
+// P2 is deliberately absent from installed binaries and the supervisor.
+#[cfg(test)]
+mod copy_lab;
