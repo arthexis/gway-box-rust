@@ -5,7 +5,7 @@ on:
       mode:
         description: Replicated campaign or bounded block calibration
         type: choice
-        options: [campaign, calibration, coordinated, attribution]
+        options: [campaign, calibration, coordinated, attribution, depth-calibration]
         default: campaign
         required: true
       seconds:
@@ -54,6 +54,7 @@ jobs:
             calibration) args=(--calibrate) ;;
             coordinated) args=(--coordinated) ;;
             attribution) args=(--attribution) ;;
+            depth-calibration) args=(--depth-calibration) ;;
             *) exit 2 ;;
           esac
           sudo -n env BOX_TEST_PARENT_MNT="$parent" \

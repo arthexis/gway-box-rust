@@ -21,7 +21,8 @@ from collections import Counter
 
 from image_layout import compose, identity, run
 from loop_close import attached_image, wait_partitions
-from pressure_coordinated import Sampler, cgroups
+from pressure_coordinated import Disk, Sampler, cgroups
+from pressure_depth import PausePressure, balanced_trials
 from pressure_load import Coverage, Load, direct_write, write_budget
 from pressure_campaign import CONTROL, POLICIES, REPETITIONS, summarize, trial_order, validate_row
 
@@ -212,7 +213,8 @@ def writer_command(*arguments):
 def writer_scope(stress, load, seconds, pause):
     unit = f"box-pressure-writer-{uuid.uuid4().hex}.scope"
     return fixture_process(unit, ["--scope"],
-                           writer_command(stress, load.writers, load.mib_per_second, seconds, *pause))
+                           writer_command(stress, load.writers, load.mib_per_second, seconds, *pause,
+                                          "--pattern", load.pattern))
 
 
 def auxiliary_service(fixture, seconds, pause_start):
@@ -274,7 +276,7 @@ def emit_report(report):
 
 
 def trial(box, devices, sequence, source, destination, expected, payload, policy, seconds, load=None,
-          coordinated=False, measure=False, units=(), pause=(5, 9), auxiliary=False):
+          coordinated=False, measure=False, units=(), pause=(5, 9), auxiliary=False, depth=False):
     target = destination / "output"
     stress = destination / "stress"
     probe = destination / "probe"
@@ -296,6 +298,10 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
     pause_start = pause_end = last_pressure = None
     pause_pressure = Coverage() if coordinated else None
     pause_observed = 0.0
+    epochs_at_resume = None
+    tracker = PausePressure(Disk(devices[1])) if depth else None
+    if tracker and tracker.disk.seq != sequence:
+        raise RuntimeError("pressure measurement requires the expected loop diskseq")
     writer_pause = []
     sampler = None
     copied = offset = epochs = paused = windows = 0
@@ -383,6 +389,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                                 sampler.mark(now, "pause")
                         if not holding and pause_start is not None and pause_end is None:
                             pause_end = now
+                            epochs_at_resume = epochs
                             if sampler:
                                 sampler.mark(now, "copy_after")
                         if holding:
@@ -393,6 +400,8 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                                 pause_pressure.observe(observation, observed)
                                 pause_observed += observed
                                 last_pressure = now
+                    if tracker:
+                        tracker.observe(holding)
                     if sampler:
                         sampler.tick(now)
                     windows += 1
@@ -472,6 +481,7 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
             and min(cpu_coverage, block_coverage, probe_coverage) >= seconds * 0.8, covered_window,
         )
         row["load"] = {"writers": load.writers, "cap_mib_per_s": load.mib_per_second,
+                       "pattern": load.pattern,
                        "per_writer_writes": [count for count, _, _ in totals]}
     if coordinated:
         measurement = sampler.report() if sampler else None
@@ -481,6 +491,10 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
                                   regime, pause[1] - pause[0],
                                   row["valid"] and pause_observed >= 0.9 * (pause[1] - pause[0]),
                                   pause_observed)}
+        if tracker:
+            row["coordinated"]["depth"] = tracker.report(pause_start, pause_end)
+            row["coordinated"]["recovered_verified_epochs"] = (
+                epochs - epochs_at_resume if epochs_at_resume is not None else 0)
         if auxiliary_outcome:
             first, last = auxiliary_outcome["first"], auxiliary_outcome["last"]
             row["coordinated"]["auxiliary"] = {
@@ -527,7 +541,41 @@ def coordinated_pairs(box, devices, sequence, source, target, digest, payload, u
         raise RuntimeError("incomplete fixture or writer inactive during a controlled copy pause")
 
 
-def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrate, coordinated=False, units=(), attribution=False):
+def depth_trial(box, devices, sequence, source, target, digest, payload, seconds, pause, load, enabled):
+    row = trial(box, devices, sequence, source, target, digest, payload, "reference", seconds,
+                load, coordinated=True, measure=enabled, pause=pause, depth=True)
+    result = row["coordinated"]
+    valid = row["valid"] and all(result["writers_during_pause"]) and result["recovered_verified_epochs"] > 0
+    return row, valid
+
+
+def calibrate_depth(box, devices, sequence, source, target, digest, payload):
+    results = {}
+    valid = True
+    for rotation, position, (writers, pattern), pair_order in balanced_trials():
+        key = f"{writers}:{pattern}"
+        for enabled in pair_order:
+            row, recovered = depth_trial(box, devices, sequence, source, target, digest,
+                                         payload, 15, (5, 9), Load(writers, 32, pattern), enabled)
+            valid = valid and recovered
+            state = row["coordinated"]
+            target_regime = "busy_without_queue" if writers == 1 else "queue"
+            eligible = recovered and state["depth"]["qualified"][target_regime]
+            if enabled:
+                eligible = eligible and state["measurement"]["core_qualified"]
+            results.setdefault(key, []).append(eligible)
+            emit_report({"depth_calibration": {"rotation": rotation, "position": position,
+                                               "target_regime": target_regime, "qualified": eligible,
+                                               "copy_load_recovered": recovered, "row": row}})
+    emit_report({"depth_summary": {key: {"rows": len(flags), "qualified_rows": sum(flags),
+                                         "qualified": all(flags)}
+                                  for key, flags in sorted(results.items())},
+                 "copy_load_recovered": valid})
+    if not valid:
+        raise RuntimeError("incomplete depth fixture or copy did not recover after its pause")
+
+
+def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrate, coordinated=False, units=(), attribution=False, depth=False):
     expected_image = identity(image)
     node = run("losetup", "--find", "--show", "--partscan", image).decode().strip()
     if not re.fullmatch(r"/dev/loop[0-9]+", node):
@@ -552,6 +600,9 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrat
                 file.flush()
                 os.fdatasync(file.fileno())
             expected = hashlib.sha256(payload).hexdigest()
+            if depth:
+                calibrate_depth(box, devices, sequence, source, target_mount, expected, payload[:128*1024])
+                return
             if coordinated or attribution:
                 coordinated_pairs(box, devices, sequence, source, target_mount, expected,
                                   payload[:128*1024], units, auxiliary=attribution)
@@ -612,6 +663,15 @@ def benchmark(box, image, directory, seconds, repetitions, timed_smoke, calibrat
                         or len({tuple(group["identity"]) for group in measurement["cgroups"].values()}) != 3):
                     raise RuntimeError(f"coordinated smoke incomplete: {result}")
                 emit_report({"coordinated_smoke": row})
+                for enabled in (False, True):
+                    depth_row, recovered = depth_trial(box, devices, sequence, source, target_mount,
+                                                        expected, payload[:128*1024], 8, (2, 5),
+                                                        Load(1, 32, "burst"), enabled)
+                    result = depth_row["coordinated"]
+                    if (not recovered or result["depth"]["sample_count"] < 20
+                            or not result["depth"]["coverage_qualified"]):
+                        raise RuntimeError(f"depth smoke did not cover pause and recovery: {result}")
+                    emit_report({"depth_smoke": depth_row})
             if seconds:
                 summary = summarize(all_results)
                 print(json.dumps({"summary": summary}, sort_keys=True), flush=True)
@@ -641,6 +701,7 @@ def main():
     mode.add_argument("--calibrate", action="store_true", help="bounded block-pressure calibration only")
     mode.add_argument("--coordinated", action="store_true")
     mode.add_argument("--attribution", action="store_true")
+    mode.add_argument("--depth-calibration", action="store_true")
     parser.add_argument("--observe-service", action="append", default=[], metavar="UNIT")
     args = parser.parse_args()
     if args.observe_service and not (args.coordinated or args.attribution):
@@ -653,7 +714,7 @@ def main():
         compose(directory)
         benchmark(box, directory / "candidate.img", directory, args.seconds,
                   REPETITIONS if args.seconds else 1, args.timed_smoke, args.calibrate,
-                  args.coordinated, args.observe_service, args.attribution)
+                  args.coordinated, args.observe_service, args.attribution, args.depth_calibration)
 
 
 if __name__ == "__main__":
