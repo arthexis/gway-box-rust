@@ -187,3 +187,25 @@ Exercise PID reuse, stale invocation, lost replies, cancellation during
 cleanup, reboot and collection. Then verify isolation with real systemd in
 a disposable environment using directories only. Keep acceptance evidence
 separate and tied to the tested generation and medium.
+
+## P4b regular-file closure fixture
+
+Run `cargo test --locked --lib image_close`. The synthetic worker receives an
+already composed regular-file stand-in under a fixed private path. The P4a
+test exercises partition and boot reference validation separately. Admission
+pins the parent identity and target device, inode, length, modification
+timestamp and first-sector digest in the existing manifest. This evidence
+depends on a quiescent private directory and only samples the first sector.
+A device and inode pair is local filesystem evidence.
+
+Persist Closing under the existing writer. Check the opened regular file,
+sync it, release its descriptor, sync its parent and recheck identity before
+the terminal job update. LabImageClosed records this sequence in the
+supervisor archive. Cancellation or an EIO before the terminal update
+withholds the success receipt. A simulated worker loss during Closing leaves
+reconciliation to the supervisor and blocks replay. The history describes
+the job at closure time and remains available after a pathname changes.
+
+The test observes sync errors and descriptor release through normal Rust
+drop. Hardware identity, flush of real volumes, checked unmount, device
+removal and physical boot remain future acceptance work.
