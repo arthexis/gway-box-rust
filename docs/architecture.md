@@ -3,6 +3,9 @@
 This is the implementation target. P0 provides types and a pure decision
 after worker loss. The following operations are future work.
 
+P0 has no storage backend. See [state and recovery flows](state.md) for
+the distinction between the pure decision and the future service protocol.
+
 ## Handoff
 
 Remote authenticates and authorizes the administrative operation once.
@@ -35,6 +38,11 @@ bootstrap, approval protocol, scheduler, timer or enable switch is needed.
    reconcile by ID. Never spawn another worker on transport retry.
    Acknowledgement covers launch only. Query the same record if the
    response was lost or the unit already disappeared.
+
+Restart=no prevents an unconditional replay. Explicit recovery may start a
+new invocation of the same job only at a proven read-only boundary. On
+manager timeout, return the correlation and unresolved launch status promptly.
+A fresh boot needs explicit reconciliation of unfinished jobs.
 
 Remote's execution timeout, CPU quota and memory budget end with the launcher.
 Do not propagate them to the job. Honor actual admission restrictions and
@@ -96,6 +104,8 @@ backup API to a target temporary file with bounded contention handling.
 Fix only destination boot references. Require successful child exits, I/O,
 flush, close and clean unmount before publishing Closed and safe removal.
 Physical boot and functional restore tests separately establish acceptance.
+Require syncfs and normal unmount on both volumes. Publish the local result
+durably before signalling removal. Retry a lost notification by receipt.
 Full integrity review is opt-in. Boot alone cannot establish data integrity.
 
 ## Transition

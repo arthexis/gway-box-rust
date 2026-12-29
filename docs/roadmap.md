@@ -21,3 +21,20 @@
 Protect main with a pull request and current GitHub Actions checks named
 `lint`, `test (linux-x86_64)` and `test (linux-arm64)`. Confirm the names
 against the first live run. Review independently before merge.
+
+## Migration evidence
+
+Compare selections in shadow mode using synthetic exports. Keep old inputs
+read-only. Without a trusted base, freeze observed choices and flag unknown
+provenance. Exercise conflicts, a repeated import and a concurrent revision
+change. Before switching writers, reconcile every pending attempt and prove
+rollback with the previous binary and matching profile. Retain receipts.
+
+## CI evidence
+
+The three check names above match the initial PR run. Confirm required
+checks against the active ruleset separately. Both Linux jobs check uname,
+run locked tests, build release twice in different directories and compare
+bytes. Lint runs on x86_64. These jobs establish neither target OS support
+nor systemd isolation, physical recovery or cross-host reproducibility.
+Keep publication disabled pending the licensing decision.

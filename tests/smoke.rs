@@ -37,20 +37,71 @@ fn loss_does_not_replay_writes() {
         phase: Phase::Inspecting,
         cancel_requested: false,
     };
-    assert_eq!(job.after_worker_loss(boot), Recovery::RecheckReadOnly);
-    assert_eq!(job.after_worker_loss([0; 16]), Recovery::Reconcile);
-    job.cancel_requested = true;
-    assert_eq!(job.after_worker_loss(boot), Recovery::Reconcile);
-    job.cancel_requested = false;
-    for phase in [
-        Phase::Preparing,
-        Phase::Copying,
-        Phase::Closing,
-        Phase::Uncertain,
-    ] {
+    use Recovery::{RecheckReadOnly, Reconcile, ReturnResult};
+    let cases = [
+        (Phase::Admitted, RecheckReadOnly, Reconcile),
+        (Phase::Inspecting, RecheckReadOnly, Reconcile),
+        (Phase::Preparing, Reconcile, Reconcile),
+        (Phase::Copying, Reconcile, Reconcile),
+        (Phase::Closing, Reconcile, Reconcile),
+        (Phase::Uncertain, Reconcile, Reconcile),
+        (Phase::Closed, ReturnResult, ReturnResult),
+        (Phase::Failed, ReturnResult, ReturnResult),
+        (Phase::Cancelled, ReturnResult, ReturnResult),
+    ];
+    for (phase, normal, interrupted) in cases {
         job.phase = phase;
-        assert_eq!(job.after_worker_loss(boot), Recovery::Reconcile);
+        for (current, cancel, expected) in [
+            (boot, false, normal),
+            (boot, true, interrupted),
+            ([0; 16], false, interrupted),
+            ([0; 16], true, interrupted),
+        ] {
+            job.cancel_requested = cancel;
+            assert_eq!(
+                job.after_worker_loss(current),
+                expected,
+                "{phase:?}, same boot = {}, cancel = {cancel}",
+                current == boot
+            );
+        }
     }
-    job.phase = Phase::Closed;
-    assert_eq!(job.after_worker_loss([0; 16]), Recovery::ReturnResult);
+}
+
+#[test]
+fn cli_rejects_extra_arguments_without_echoing_them() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gway-box"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run(&["-h"]).stdout, run(&["--help"]).stdout);
+    let marker = "private-fixture";
+    for args in [
+        &[][..],
+        &[marker],
+        &["--help", marker],
+        &["--version", marker],
+        &["worker", marker],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(marker));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_rejects_non_utf8_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_gway-box"))
+        .arg(OsStr::from_bytes(b"--help\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
 }
