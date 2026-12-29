@@ -1,0 +1,19 @@
+{
+  "device": "example-device",
+  "revision": 7,
+  "base": {
+    "version": "1",
+    "rules": {
+      "notes": {"path": "/example/notes", "selection": "Include", "required": false},
+      "drafts": {"path": "/example/drafts", "selection": "Exclude", "required": false},
+      "data": {"path": "/example/data", "selection": "Include", "required": true}
+    }
+  },
+  "overrides": {
+    "drafts": {"selection": "Exclude"},
+    "notes": {"path": "/example/private-notes"}
+  },
+  "local": {
+    "manuals": {"path": "/example/manuals", "selection": "Include", "required": false}
+  }
+}

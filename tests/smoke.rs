@@ -27,7 +27,7 @@ fn loss_does_not_replay_writes() {
                 request: RequestId("synthetic".into()),
                 job: JobId([2; 16]),
             },
-            device: DeviceId("fixture".into()),
+            device: DeviceId::try_from("fixture".to_owned()).unwrap(),
             profile_revision: 1,
             plan_digest: [3; 32],
             source: MediaFingerprint([4; 32]),

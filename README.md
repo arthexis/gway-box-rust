@@ -2,10 +2,11 @@
 
 On-demand recovery for Linux devices. Design and development only.
 
-P0 exposes only `gway-box --help` (`-h`) and `gway-box --version`. Other arguments
+The CLI exposes only `gway-box --help` (`-h`) and `gway-box --version`. Other arguments
 return exit code 2. The library models in-memory values and conservative
 recovery decisions. It neither starts a job nor touches backup media.
 
+- [Device profile review and synthetic examples](docs/profiles.md)
 - [Architecture and handoff](docs/architecture.md)
 - [State and recovery flows](docs/state.md)
 - [Roadmap and release gates](docs/roadmap.md)
