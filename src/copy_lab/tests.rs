@@ -256,3 +256,101 @@ fn cancellation_and_rsync_failure_do_not_claim_success() {
         });
     })
 }
+
+#[test]
+fn literal_names_stay_anchored_and_filter_metacharacters_fail_closed() {
+    fixture(|src, dst| {
+        let keep = "--filter=+ docs:2026/nota con espacios";
+        let other = "else/--filter=+ docs:2026/nota con espacios";
+        for name in [keep, other, "--filter=+ docs:2026/nota con espacios extra"] {
+            write(src, name);
+        }
+        let cancel = AtomicBool::new(false);
+        for name in ["/a*b", "/a?b", "/a[b", "/a\\b", "/a\nb"] {
+            let p = profile(&[("/", Include), (name, Exclude)]);
+            assert!(matches!(
+                copy(src, dst, &p, &[], &cancel),
+                Err(Failure::Invalid)
+            ));
+            assert!(!dst.exists());
+        }
+        let p = profile(&[(&format!("/{keep}"), Include)]);
+        copy(src, dst, &p, &[], &cancel).unwrap();
+        assert_eq!(fs::read_to_string(dst.join(keep)).unwrap(), keep);
+        assert!(!dst.join(other).exists());
+        assert!(
+            !dst.join("--filter=+ docs:2026/nota con espacios extra")
+                .exists()
+        );
+    });
+}
+
+#[test]
+fn nested_declared_home_opens_only_selected_leaves_and_keeps_worktree_metadata() {
+    fixture(|src, dst| {
+        let keep = [
+            ".codex/worktrees/w/.git",
+            ".codex/worktrees/w/dirty",
+            ".codex/worktrees/w/private/KEEP.md",
+            ".codex/worktrees/w/private/worktrees/n/edited",
+        ];
+        let omit = [
+            ".codex/history.sqlite",
+            ".codex/worktrees/w/private/auth.json",
+            ".codex/worktrees/w/private/other.md",
+            ".codex/worktrees/w/private/worktrees/other/data",
+            ".codex/worktrees/w/private/worktrees/n/.codex/log",
+        ];
+        for name in keep.into_iter().chain(omit) {
+            write(src, name);
+        }
+        let homes = [Path::new("/.codex/worktrees/w/private")];
+        let cancel = AtomicBool::new(false);
+        let mut p = profile(&[
+            ("/", Include),
+            ("/.codex/worktrees/w", Include),
+            ("/.codex/worktrees/w/private/KEEP.md", Include),
+            ("/.codex/worktrees/w/private/worktrees/n", Include),
+        ]);
+        p.base
+            .rules
+            .get_mut("/.codex/worktrees/w/private/KEEP.md")
+            .unwrap()
+            .required = false;
+        copy(src, dst, &p, &homes, &cancel).unwrap();
+        for name in keep {
+            assert_eq!(fs::read_to_string(dst.join(name)).unwrap(), name);
+        }
+        for name in omit {
+            assert!(!dst.join(name).try_exists().unwrap(), "{name}");
+        }
+    });
+}
+
+#[test]
+fn existing_source_aliases_at_the_destination_are_never_reused() {
+    fixture(|src, dst| {
+        write(src, "payload");
+        let file = src.join("payload");
+        let alias = dst.with_file_name("hard-link");
+        fs::hard_link(&file, &alias).unwrap();
+        let dangling = dst.with_file_name("dangling");
+        symlink("absent", &dangling).unwrap();
+        let p = profile(&[("/", Include)]);
+        let cancel = AtomicBool::new(false);
+        for occupied in [&alias, &dangling] {
+            assert!(copy(src, occupied, &p, &[], &cancel).is_err());
+        }
+        assert_eq!(fs::read_link(dangling).unwrap(), Path::new("absent"));
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            alias.metadata().unwrap().ino()
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"payload");
+        copy(src, dst, &p, &[], &cancel).unwrap();
+        assert_ne!(
+            dst.join("payload").metadata().unwrap().ino(),
+            alias.metadata().unwrap().ino()
+        );
+    });
+}

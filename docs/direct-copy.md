@@ -31,6 +31,28 @@ A second run uses a different directory. There is no deletion or resume.
   dedicated process group and waits for the direct child. Treat any partial
   tree as incomplete. The fixture owner cleans up only its own scratch tree.
 
+## Review evidence and boundaries
+
+The [directory tests](../src/copy_lab/tests.rs) include an option-like
+filename with spaces, a nested declared home inside a worktree, an optional
+explicit Markdown file, a linked-worktree .git file and occupied targets
+including a hard link to source data and a dangling symlink. Preserving the
+.git file does not prove that its external object store was also selected.
+
+A separate instrumented x86_64 run with rsync 3.2.7 counted one invocation
+per fresh target for normal completion, cancellation during transfer and
+injected EIO at each final directory sync. The cancelled child exited 20.
+Neither sync failure produced Copied. Repeating against the occupied target
+started no new transfer. These are individual lab observations outside CI.
+
+This guard applies to a destination path. A different fresh destination
+can start another copy. The helper has no persistent request index or
+supervisor handoff. Required checks cover selector types, not every child.
+The test checks mode and user xattrs. ACL transfer is requested but ACL
+equivalence and ownership are not established. A hard link with a selected
+name can still expose bytes also named under an excluded tree. Resolve
+such aliases before using path selection as a confidentiality boundary.
+
 ## Before any real medium
 
 Validate live mount topology, stable hardware identity and replacement,
