@@ -331,7 +331,7 @@ impl Phase {
         #[cfg(test)]
         if matches!(
             self,
-            Self::LabCopied | Self::LabPublished | Self::LabImageClosed
+            Self::LabCopied | Self::LabPublished | Self::LabImageClosed | Self::LabMediaClosed
         ) {
             return true;
         }

@@ -39,6 +39,8 @@ pub(crate) struct Manifest {
 pub(crate) enum Outcome {
     Sqlite(sqlite::Issue),
     ImageClose(image_close::Stage, Option<i32>),
+    MediaClosed(super::media_close::Closed),
+    MediaCloseFailed(super::media_close::Stage, Option<i32>),
     Exit(Option<i32>),
     Io(Option<i32>),
     Invalid,
