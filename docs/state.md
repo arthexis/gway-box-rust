@@ -56,8 +56,28 @@ The launcher does not query systemd or infer success from service exit.
 
 Tests use real temporary files, concurrent callers, a child process exit
 and a fake manager. The command test inspects arguments without starting
-a service. Effective cgroup independence and collection still require a
-separate authorized systemd laboratory before integration.
+a service. CI separately runs the [systemd laboratory](../src/supervisor/tests/systemd_lab.rs)
+on disposable hosted Linux VMs.
+
+### P1c transient service laboratory
+
+Use only the ephemeral Linux jobs in the CI workflow. They require systemd
+as PID 1, unified cgroups and the runner's existing noninteractive sudo.
+The dedicated step selects the ignored harness test by exact name. An
+ordinary cargo test run alone is insufficient. No installed worker, policy
+changes, persistent units or storage devices are needed.
+
+The test shares the transient command builder and supervisor. It substitutes
+the test executable and a temporary working directory. Only the simulated
+launcher receives CPU, memory and runtime limits. After the launcher exits
+and is collected, inspect the live worker's MainPID, kernel cgroup path,
+CPU and memory settings and systemd runtime limit. Both units share host
+and system.slice constraints. The worker must be outside the launcher.
+Release one worker normally. For the second, discard a successful queue
+acknowledgement, retry the same ID and request cooperative cancellation.
+Require both the worker unit and cgroup to disappear before reopening the
+archived result. This does not test real Remote admission, power loss,
+host reboot, or any media operation.
 
 ## P1b recovery evidence
 
