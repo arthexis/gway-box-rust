@@ -130,7 +130,8 @@ file transport. The ordinary copy path invokes no Git commands.
 | --- | --- |
 | Worktree and pool without common metadata | HEAD lookup fails |
 | Worktree and common metadata without pool | HEAD matches but the parent commit and full fsck fail |
-| All three and the document | Full fsck, parent commit, HEAD, worktree list, staged index, both diffs, working files, untracked bytes, mode, symlink and document match |
+| Complete history without the linked worktree index | HEAD and full fsck pass, but the staged version is unavailable and the index differs |
+| All three and the document, including the index | Full fsck, parent commit, HEAD, worktree list, staged index, both diffs, working files, untracked bytes, mode, symlink and document match |
 
 The full object scan belongs only to this restore test. Operational Codex
 credentials and history stay excluded in every candidate. This fixture

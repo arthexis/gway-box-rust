@@ -96,7 +96,16 @@ fn linked_worktree_needs_both_common_metadata_and_alternate_objects() {
         // new include rules from Git files inside a selected worktree.
         let missing_common = dst.with_file_name("without-common");
         let missing_pool = dst.with_file_name("without-objects");
-        for candidate in [missing_common.as_path(), missing_pool.as_path(), dst] {
+        let missing_index = dst.with_file_name("without-index");
+        let index = git(&wt, &["rev-parse", "--git-path", "index"]);
+        let index = Path::new(std::str::from_utf8(&index).unwrap().trim_end());
+        let selector = Path::new("/").join(index.strip_prefix(src).unwrap());
+        for candidate in [
+            missing_common.as_path(),
+            missing_pool.as_path(),
+            missing_index.as_path(),
+            dst,
+        ] {
             let mut rules = vec![
                 ("/.codex/worktrees/topic", Selection::Include),
                 ("/.codex/NOTES.md", Selection::Include),
@@ -106,6 +115,9 @@ fn linked_worktree_needs_both_common_metadata_and_alternate_objects() {
             }
             if candidate != missing_pool {
                 rules.push(("/pool/.git/objects", Selection::Include));
+            }
+            if candidate == missing_index {
+                rules.push((selector.to_str().unwrap(), Selection::Exclude));
             }
             let receipt = copy(
                 src,
@@ -139,6 +151,15 @@ fn linked_worktree_needs_both_common_metadata_and_alternate_objects() {
                 .success()
         );
         fs::rename(src, &missing_pool).unwrap();
+        // History can be complete even when the staged version has been lost.
+        fs::rename(&missing_index, src).unwrap();
+        assert!(!index.try_exists().unwrap());
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), expected[0]);
+        git(&wt, &["fsck", "--full", "--strict", "--no-dangling"]);
+        assert_eq!(fs::read(wt.join("tracked")).unwrap(), b"working tree\n");
+        assert!(!invoke(&wt, &["show", ":tracked"]).status.success());
+        assert_ne!(git(&wt, &["ls-files", "--stage", "-z"]), expected[2]);
+        fs::rename(src, &missing_index).unwrap();
         fs::rename(dst, src).unwrap();
 
         git(&wt, &["cat-file", "-e", base.trim()]);
