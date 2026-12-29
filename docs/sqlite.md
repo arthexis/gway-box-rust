@@ -89,3 +89,57 @@ explicit successful connection closes and a fresh output check. Revisit
 finish diagnostics and metadata restoration before production use.
 The negative synthetic view registers a test-only function to prove it
 remains blocked. Capture never registers functions or loads extensions.
+
+## Archive routing and expression-index compatibility
+
+A synthetic expression index on `json_extract` reproduces a read-only
+schema-policy failure on SQLite 3.40.1 with trusted schema off. The same
+database passes read-only integrity, the native backup and an indexed
+query on the tested SQLite 3.46.1 build with the policy unchanged. Keep
+the affected resource classified as validation unavailable when the
+configured engine cannot read its schema. Use a compatible, supported
+SQLite build for a controlled diagnostic with the same trust policy.
+Preserve the phase, resource, version and codes in the existing receipt.
+A compatibility error gives no evidence of structural damage or of
+integrity. A later engine can still reject other schema features. The
+fixture tests capabilities of the linked build.
+
+| Evidence for the selected family | Proposed route |
+| --- | --- |
+| Stable archived generation, no writer can access it throughout transfer, no WAL, SHM or rollback journal | Include the main file in the normal rsync pass. Reuse validation evidence only when bound to that same immutable generation. Record omitted semantic checks as unavailable or deferred. |
+| Active database, WAL with a safely accessible coherent read view, or writer exclusion unavailable | Exclude the main file and its companions from bulk rsync. Use the bounded SQLite Online Backup API with normal WAL visibility. |
+| Unknown consistency or a hot journal where no safe read view can be obtained | Defer or fail with the resource and phase. Recovery requires a coherent private snapshot. Preserve the family intact when retaining forensic input. |
+
+The file route requires evidence of writer exclusion from the existing
+capture policy, such as custody of a finalized immutable archive. It also
+requires a valid standalone file and ordinary path checks. Modification
+timestamps and missing sidecars cannot prove quiescence. The fixtures
+control the writers directly. This change exercises both routes without
+adding an operational classifier or treating an active capture failure as
+permission to copy raw files. A completed byte copy records transport
+success only. A required semantic check that is unavailable still
+withholds completion.
+
+### Synthetic timing
+
+Run `cargo test --locked --lib compare_archived_sqlite_copy_cost -- --ignored --nocapture`.
+The fixture compares 32 families totaling 8,650,752 bytes with identical
+bytes presented as ordinary files, prechecked archives through one rsync
+and per-family native backup. Three runs on x86_64 tmpfs with SQLite 3.40.1
+and rsync 3.2.7, debug Rust build, warm data and fresh destinations:
+
+| Route | Median total | Median per input | Total range |
+| --- | ---: | ---: | ---: |
+| Ordinary files via rsync | 81.60 ms | 2.55 ms/input | 81.47–81.67 ms |
+| Archived databases via rsync | 101.61 ms | 3.18 ms/family | 81.45–101.96 ms |
+| Per-family SQLite backup | 18.71 ms | 0.58 ms/family | 17.32–21.66 ms |
+
+Per-family values divide wall time by count and include shared startup.
+Run timing excludes fixture creation. Each route includes its own close
+and sync work. On tmpfs, rsync startup and worker polling are visible
+while sync does not model a USB device. These results do not project
+backup speed on physical media. The proposed file route shares the already
+required rsync invocation and avoids serial SQLite work before transfer.
+Measure inspection, archive transfer, native capture, and final sync
+separately on larger representative fixtures. Report external preflight
+timing as a phase duration, separate from end-to-end backup duration.
