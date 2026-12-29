@@ -1,5 +1,10 @@
 """Deterministic coverage, balance and pairing checks for the long lab."""
+import errno
+from pathlib import Path
 import unittest
+from unittest.mock import patch
+
+from loop_close import wait_detached
 
 from pressure_campaign import CONTROL, POLICIES, REPETITIONS, summarize, trial_order, validate_row
 
@@ -19,6 +24,17 @@ def row(policy, repetition, **changes):
 
 
 class Campaign(unittest.TestCase):
+    def test_loop_detach_tolerates_sysfs_teardown_race(self):
+        with patch.object(Path, "read_text", side_effect=[
+            OSError(errno.ENODEV, "teardown"), FileNotFoundError()
+        ]) as read, patch("loop_close.time.sleep") as wait:
+            wait_detached(Path("/sys/fixture"), Path("/tmp/image"))
+        self.assertEqual(read.call_count, 2)
+        wait.assert_called_once()
+        with patch.object(Path, "read_text", return_value="/tmp/foreign-image"):
+            with self.assertRaisesRegex(RuntimeError, "rebound"):
+                wait_detached(Path("/sys/fixture"), Path("/tmp/image"))
+
     def test_balance_and_alternating_pairs(self):
         orders = [trial_order(list(POLICIES), index, paired=True) for index in range(REPETITIONS)]
         positional = [[x for x in order if x != CONTROL] for order in orders]
