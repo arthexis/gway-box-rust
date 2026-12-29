@@ -1,0 +1,88 @@
+"""Bounded direct-write calibration for the disposable ext4 fixture."""
+from collections import Counter
+from dataclasses import dataclass
+import mmap
+import os
+import time
+
+
+@dataclass(frozen=True)
+class Load:
+    writers: int
+    mib_per_second: int
+
+    def __post_init__(self):
+        if self.writers not in (1, 12) or self.mib_per_second not in (8, 16, 32, 64):
+            raise ValueError("unsupported calibration setting")
+
+
+def write_budget(setting, seconds, size):
+    if not 0 < seconds <= 15 or size != 128 * 1024:
+        raise ValueError("invalid calibration budget")
+    return int(seconds * setting.mib_per_second * 2**20 // size // setting.writers)
+
+
+def direct_write(start, stop, file, payload, deadline, setting, index, seconds):
+    count = 0
+    first = last = None
+    limit = write_budget(setting, seconds, len(payload))
+    interval = len(payload) * setting.writers / (setting.mib_per_second * 2**20)
+    fd = os.open(file, os.O_WRONLY | os.O_DIRECT | os.O_NOFOLLOW)
+    try:
+        with mmap.mmap(-1, len(payload)) as aligned:
+            aligned[:] = payload
+            start.wait()
+            while count < limit and time.monotonic() < deadline[0] and not stop.is_set():
+                issued = time.monotonic()
+                if os.pwrite(fd, aligned, index * len(payload)) != len(payload):
+                    raise RuntimeError("short direct write")
+                os.fdatasync(fd)
+                last = time.monotonic()
+                if first is None:
+                    first = issued
+                count += 1
+                if stop.wait(max(0.0, min(issued + interval, deadline[0]) - last)):
+                    break
+    finally:
+        os.close(fd)
+    return count, first, last
+
+
+class Coverage:
+    def __init__(self):
+        self.counts = Counter()
+        self.longest = Counter()
+        self.current = Counter()
+        self.elapsed = 0.0
+
+    def observe(self, sample, seconds):
+        disk = sample["destination"]
+        cpus = sample["logical_cpus"]
+        if disk is None or not cpus or any(row["iowait_pct"] is None for row in cpus):
+            self.current.clear()
+            return
+        self.elapsed += seconds
+        busy = disk["busy_pct"] > 95
+        queue = disk["queue_mean"] > 8 or disk["queue_now"] > 8
+        regimes = set()
+        if busy:
+            regimes.add("busy_and_queue" if queue else "busy_without_queue")
+        if queue:
+            regimes.add("queue")
+            if not busy:
+                regimes.add("queue_without_busy")
+        iowait = max(row["iowait_pct"] for row in cpus)
+        for limit in (50, 70, 75):
+            if iowait > limit:
+                regimes.add(f"iowait_{limit}_with_block" if busy or queue else f"iowait_{limit}_only")
+        self.current = Counter({key: self.current[key] + seconds for key in regimes})
+        self.counts.update(regimes)
+        for key in regimes:
+            self.longest[key] = max(self.longest[key], self.current[key])
+
+    def result(self, regime, seconds, valid, covered):
+        measured = min(covered, self.elapsed)
+        hit = self.longest[regime]
+        return {"windows": dict(self.counts), "longest_observed_s": dict(self.longest),
+                "complete_window_s": measured, "target": regime,
+                "sufficient": bool(valid and measured >= seconds * 0.8 and hit >= 2.0)}

@@ -199,3 +199,39 @@ To run the full mode in an authorized disposable VM, pass
 `--seconds 60` to the same driver. The official field baseline remains
 1 h 33 min 43 s with 45.91 GB physically written. Virtual loop results
 cannot establish a field improvement or replace physical acceptance.
+
+## Calibrate sustained block pressure before another campaign
+
+Run the manual **Replicated pressure benchmark** with
+`mode=calibration` on disposable Linux runners after review. It uses the
+same image, reference copy, service probe, CPU competitor and 100 ms
+sampler. Each rung lasts 15 seconds. One direct writer tests occupancy
+with little concurrency. Twelve direct writers test queue depth.
+Both use fresh scratch output and separate, preallocated 128 KiB ext4
+regions with one synchronous operation per writer. Sweep aggregate
+competitor caps of 16, 32 and 64 MiB/s. Cap each writer's operation
+count independently. The hottest rung permits at most 960 MiB of
+competitor payload per runner. The loop layer may split a write into
+multiple kernel requests, so writer count is distinct from queue depth.
+
+Compare the actual same-window JSON metrics. Busy crosses above 95%,
+and queue crosses when weighted mean or observed in-flight depth
+exceeds 8. Report busy without queue, queue without busy, overlap,
+and iowait-only or iowait-with-block at 50/70/75%. A rung covers its
+target only when at least 80% of its duration has valid telemetry and
+each competing load and reference service also runs for at least
+80%. Require at least two consecutive seconds of observed target
+windows. Missing data breaks the sequence. The result includes the
+longest runs, reason counts, measured peaks, service latency, useful
+throughput, integrity and sector counters with competing payload recorded
+separately.
+
+Use the lowest cap with adequate coverage on a given runner in a later
+replicated experiment. A successful smoke test or completed rung with
+inadequate coverage leaves the pressure hypothesis unresolved. If no
+rung reaches the target, report the limitation and evaluate a dedicated
+Linux VM with controlled virtual storage latency before repeating
+the campaign. The workflow keeps limits and policies unchanged.
+It uses only disposable loop images and establishes no improvement
+against the Python field baseline. The prior 60-second campaign and its
+original artifacts are retained separately.
