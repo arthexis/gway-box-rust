@@ -1,5 +1,6 @@
 //! Only the test harness can construct or execute this fixed directory layout.
 mod candidate;
+mod image_close;
 use super::*;
 use crate::{
     Intent, Job, JobId, MediaFingerprint, Phase, Receipt, RequestId, supervisor::Supervisor,
@@ -28,6 +29,8 @@ pub(crate) struct Manifest {
     databases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     candidate: Option<candidate::Layout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<image_close::Identity>,
     expires: u64,
     scenario: Scenario,
 }
@@ -35,6 +38,7 @@ pub(crate) struct Manifest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Outcome {
     Sqlite(sqlite::Issue),
+    ImageClose(image_close::Stage, Option<i32>),
     Exit(Option<i32>),
     Io(Option<i32>),
     Invalid,
@@ -56,7 +60,10 @@ impl Manifest {
             profile_revision: self.profile.revision,
             plan_digest: digest(&(&self, &request))?,
             source: MediaFingerprint(digest(&self.source)?),
-            target: MediaFingerprint(digest(&(self.parent, "new"))?),
+            target: MediaFingerprint(match &self.image {
+                Some(image) => digest(&(self.parent, image_close::NAME, image))?,
+                None => digest(&(self.parent, "new"))?,
+            }),
             boot_id,
             manifest: Some(self),
         })
@@ -197,6 +204,9 @@ fn execute(s: &Supervisor, id: JobId, dir: &Path) -> io::Result<Job> {
         return Ok(job);
     }
     let plan = job.intent.manifest.as_ref().unwrap();
+    if let Some(image) = &plan.image {
+        return image_close::execute(s, id, dir, plan, image, writer, |_, file| file.sync_all());
+    }
     let mut worker = Worker {
         s,
         id,
@@ -273,6 +283,7 @@ fn setup(src: &Path, scenario: Scenario) -> (Supervisor, Intent) {
         parent: root(dir).unwrap(),
         databases: vec![],
         candidate: None,
+        image: None,
         homes: vec!["/custom-home".into()],
         profile: profile(&[("/", Selection::Include)]),
         expires: SystemTime::now()

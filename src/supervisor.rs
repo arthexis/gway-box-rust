@@ -322,7 +322,10 @@ impl Supervisor {
 impl Phase {
     pub(crate) fn terminal(self) -> bool {
         #[cfg(test)]
-        if matches!(self, Self::LabCopied | Self::LabPublished) {
+        if matches!(
+            self,
+            Self::LabCopied | Self::LabPublished | Self::LabImageClosed
+        ) {
             return true;
         }
         matches!(
