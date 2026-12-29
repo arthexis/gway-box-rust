@@ -152,3 +152,39 @@ host load left intact. The virtual loop does not model device caches or
 flash write amplification. The field baseline remains authoritative for
 the field environment. Repeated paired trials on comparable hardware
 are required before changing policy.
+
+## Replicated VM measurements
+
+The short #21 run copied **2 MiB per trial**. Eleven of the twelve
+trials had no pauses. ARM64 hysteresis saw three iowait crossings in
+eight windows and paused in four windows. Block limits did not cross.
+The service probe p95 across those trials ranged from 0.058 to 0.203 ms.
+Destination loop writes ranged from 6.98 to 8.82 MB, including competing
+writes and filesystem IO.
+
+The manually dispatched **Replicated pressure benchmark** workflow runs
+on both native architectures. Select 60, 90 or 120 seconds per trial.
+Each runner performs five repetitions of all six policies. It seeds one
+order and rotates the starting position each repetition. The CPU, block
+and service loads use a shared deadline independent of copy progress or
+pacing. Work stops at that deadline, with a bounded final sample and
+file sync. A production copy remains outside this workflow.
+
+A trial copies repeated 2 MiB epochs into a bounded output file. Each
+complete epoch is synced and verified against the seed digest before
+truncation. The final partial epoch is verified against its source
+prefix. The report separates epoch sync and verification time, useful
+bytes, loop sector deltas, probe latency, and sampling overhead.
+Sampling overhead includes sampler child CPU time and elapsed time
+beyond the observed counter window. These values characterize the
+observer with sampling enabled. They do not isolate its effect on the
+competing service. Every runner exports the JSONL trials and policy
+medians. Source cache eviction is advisory, and all IO budgets apply
+only to synthetic files.
+
+The ordinary PR checks keep the short six-policy fixture and add
+a 1.5 s timed reference smoke with at least two verified epochs.
+To run the full mode in an authorized disposable VM, pass
+`--seconds 60` to the same driver. The official field baseline remains
+1 h 33 min 43 s with 45.91 GB physically written. Virtual loop results
+cannot establish a field improvement or replace physical acceptance.

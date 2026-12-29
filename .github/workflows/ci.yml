@@ -121,5 +121,5 @@ jobs:
           parent=$(stat -Lc %i /proc/self/ns/mnt)
           sudo -n env BOX_TEST_PARENT_MNT="$parent" \
             unshare --mount --propagation private python3 -E -s \
-            tests/fixtures/pressure_vm.py target/release/gway-box |
+            tests/fixtures/pressure_vm.py target/release/gway-box --timed-smoke |
             tee "$RUNNER_TEMP/pressure-vm.jsonl"

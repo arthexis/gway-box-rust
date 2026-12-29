@@ -1,0 +1,56 @@
+name: Replicated pressure benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Fixed seconds per trial
+        type: choice
+        options: ['60', '90', '120']
+        default: '60'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Replicated pressure (${{ matrix.arch }})
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare disposable runner
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fdisk mtools e2fsprogs
+          sudo -n test -c /dev/loop-control || sudo -n modprobe loop
+          cargo build --release --locked
+      - name: Measure five rotated repetitions per policy
+        timeout-minutes: 69
+        shell: bash
+        env:
+          BOX_BENCH_SECONDS: ${{ inputs.seconds }}
+        run: |
+          set -euo pipefail
+          parent=$(stat -Lc %i /proc/self/ns/mnt)
+          sudo -n env BOX_TEST_PARENT_MNT="$parent" \
+            unshare --mount --propagation private python3 -E -s \
+            tests/fixtures/pressure_vm.py target/release/gway-box --seconds "$BOX_BENCH_SECONDS" |
+            tee "$RUNNER_TEMP/pressure-replicated.jsonl"
+      - name: Save per-trial records and medians
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pressure-${{ matrix.arch }}
+          path: ${{ runner.temp }}/pressure-replicated.jsonl
+          if-no-files-found: ignore
+          retention-days: 14
