@@ -34,8 +34,12 @@ writers. Different databases have separate consistency points.
 
 Keep trusted schema off throughout. Only the destination backup handle is
 writable. Close it, reject residual sidecars, reopen the private standalone
-output read-only and immutable, compare schema counts and sync file and
-parent. Never use immutable on the source. The schema test is intentionally
+output read-only and immutable, compare snapshot metadata and sync file and
+parent. At Reopen, require the original output inode and exactly the pinned
+page count times page size in bytes. Use the read transaction for this
+calculation because WAL may contain pages absent from the main file.
+Compare page count, page size, schema object count and user_version. A
+valid database without schema objects still has a nonempty first page. Never use immutable on the source. The schema test is intentionally
 limited. Damage in unrelated data pages may escape detection. Full
 integrity checks belong to explicit diagnostics and controlled tests.
 
@@ -66,7 +70,9 @@ The SQLite dependency is test-only.
 
 The immutable manifest identifies the online-backup method through the
 SQLite ID list. Its enclosing job supplies the request, job ID and decision.
-A SQLite error records resource ID, linked runtime, stage, category and
+A missing or wrong-type required database fails at Inspect before destination
+creation or rsync. Its issue retains the opaque resource ID without a path
+or invented SQLite codes. A SQLite error records resource ID, linked runtime, stage, category and
 primary and extended codes when available. StructuralSignal reports an
 engine diagnostic, never independent confirmation of damage. The synthetic
 page-one changes supply independent evidence for both damage controls.

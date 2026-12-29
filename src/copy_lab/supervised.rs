@@ -638,3 +638,55 @@ fn sqlite_selection_skips_raw_wal_and_withholds_incomplete_results() {
         });
     }
 }
+
+#[test]
+fn r09_missing_required_database() {
+    rejected_database(|_| {});
+}
+
+#[test]
+fn required_database_wrong_type() {
+    rejected_database(|path| fs::create_dir(path).unwrap());
+    rejected_database(|path| std::os::unix::fs::symlink("data", path).unwrap());
+}
+
+fn rejected_database(prepare: impl FnOnce(&Path)) {
+    fixture(|src, dst| {
+        let (s, mut i) = setup(src, Scenario::Normal);
+        prepare(&src.join("private-input.db"));
+        let mut plan = i.manifest.take().unwrap();
+        plan.profile.base.rules.insert(
+            "missing".into(),
+            crate::Rule {
+                path: "/private-input.db".into(),
+                selection: Selection::Include,
+                required: true,
+            },
+        );
+        plan.databases.push("missing".into());
+        let intent = plan.bind(i.receipt.request, BOOT).unwrap();
+        let id = intent.receipt.job;
+        s.start(intent, &|_| Ok(())).unwrap();
+        let dir = src.parent().unwrap();
+        let job = execute(&s, id, dir).unwrap();
+        assert_eq!(
+            Supervisor::open(dir, BOOT).unwrap().status(id).unwrap(),
+            job
+        );
+        assert!(!dst.exists());
+        assert_eq!(job.phase, Phase::Failed);
+        assert!(job.destination.is_none());
+        let Some(Outcome::Sqlite(ref issue)) = job.outcome else {
+            panic!("missing inspection issue")
+        };
+        assert_eq!(issue.stage, sqlite::Stage::Inspect);
+        assert_eq!(issue.reason, sqlite::Reason::Invalid);
+        assert_eq!(issue.primary, None);
+        assert!(
+            !serde_json::to_string(issue)
+                .unwrap()
+                .contains("private-input")
+        );
+        assert!(matches!(job.outcome, Some(Outcome::Sqlite(issue)) if issue.resource == "missing"));
+    });
+}

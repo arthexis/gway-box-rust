@@ -134,19 +134,21 @@ fn filters(
                 }
                 by_path.insert(home.to_owned(), Selection::Exclude);
             }
-            let Some(kind) = inspect(source, path)? else {
-                if rule.required {
+            let inspected = inspect(source, path);
+            let kind = if databases.contains(id) {
+                sqlite::inspect_input(id, inspected)?
+            } else {
+                let Some(kind) = inspected? else {
+                    if rule.required {
+                        return Err(Failure::Invalid);
+                    }
+                    continue;
+                };
+                if reserved.contains(literal(path)?) {
                     return Err(Failure::Invalid);
                 }
-                continue;
+                kind
             };
-            if databases.contains(id) {
-                if !kind.is_file() {
-                    return Err(Failure::Invalid);
-                }
-            } else if reserved.contains(literal(path)?) {
-                return Err(Failure::Invalid);
-            }
             if kind.is_dir()
                 && path.extension().is_some_and(|e| e == "md")
                 && path

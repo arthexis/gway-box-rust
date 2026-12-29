@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum Stage {
+    Inspect,
     Snapshot,
     Destination,
     Backup,
@@ -31,6 +32,28 @@ pub(crate) struct Issue {
     pub(super) extended: Option<i32>,
     pub(super) stage: Stage,
     pub(super) reason: Reason,
+}
+
+fn failure(resource: &str, stage: Stage, reason: Reason) -> Failure {
+    Failure::Sqlite(Issue {
+        resource: resource.into(),
+        version: rusqlite::version().into(),
+        primary: None,
+        extended: None,
+        stage,
+        reason,
+    })
+}
+
+pub(super) fn inspect_input(
+    id: &str,
+    kind: Result<Option<fs::FileType>, Failure>,
+) -> Result<fs::FileType, Failure> {
+    match kind {
+        Ok(Some(file)) if file.is_file() => Ok(file),
+        Err(Failure::Io(_)) => Err(failure(id, Stage::Inspect, Reason::Io)),
+        _ => Err(failure(id, Stage::Inspect, Reason::Invalid)),
+    }
 }
 
 fn classify(e: &rusqlite::Error) -> Reason {
@@ -74,8 +97,21 @@ fn open(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn schema(db: &Connection) -> rusqlite::Result<i64> {
-    db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+#[derive(PartialEq)]
+struct SnapshotInfo {
+    objects: i64,
+    pages: u64,
+    page_size: u64,
+    user_version: i64,
+}
+
+fn snapshot_info(db: &Connection) -> rusqlite::Result<SnapshotInfo> {
+    Ok(SnapshotInfo {
+        objects: db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?,
+        pages: db.query_row("PRAGMA page_count", [], |r| r.get(0))?,
+        page_size: db.query_row("PRAGMA page_size", [], |r| r.get(0))?,
+        user_version: db.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+    })
 }
 
 fn sidecars(path: &Path, source: bool) -> io::Result<()> {
@@ -101,16 +137,7 @@ pub(super) fn capture(
 ) -> Result<(), Failure> {
     use Stage::*;
     let started = std::time::Instant::now();
-    let fail = |stage, reason| {
-        Failure::Sqlite(Issue {
-            resource: resource.into(),
-            version: rusqlite::version().into(),
-            primary: None,
-            extended: None,
-            stage,
-            reason,
-        })
-    };
+    let fail = |stage, reason| failure(resource, stage, reason);
     let sql = |stage| {
         move |e: rusqlite::Error| {
             let mut outcome = fail(stage, classify(&e));
@@ -136,7 +163,13 @@ pub(super) fn capture(
     let from = open(src, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql(Snapshot))?;
     // The first schema read pins the WAL snapshot across all backup steps.
     from.execute_batch("BEGIN").map_err(sql(Snapshot))?;
-    let count = schema(&from).map_err(sql(Snapshot))?;
+    let expected = snapshot_info(&from).map_err(sql(Snapshot))?;
+    // A WAL snapshot may contain more pages than the on-disk main file.
+    let bytes = expected
+        .pages
+        .checked_mul(expected.page_size)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| fail(Snapshot, Reason::Invalid))?;
     sidecars(dst, false).map_err(io(Destination))?;
     let file = File::options()
         .write(true)
@@ -166,6 +199,14 @@ pub(super) fn capture(
     to.close().map_err(|(_, e)| sql(Close)(e))?;
     before_reopen(dst).map_err(io(Reopen))?;
     // Only this newly closed standalone output can be immutable. Never bypass source WAL.
+    let output = dst.symlink_metadata().map_err(io(Reopen))?;
+    let created = file.metadata().map_err(io(Reopen))?;
+    if !output.is_file()
+        || output.len() != bytes
+        || (output.dev(), output.ino()) != (created.dev(), created.ino())
+    {
+        return Err(fail(Reopen, Reason::Invalid));
+    }
     sidecars(dst, false).map_err(io(Reopen))?;
     let path = dst.to_str().ok_or_else(|| fail(Reopen, Reason::Invalid))?;
     let uri = format!(
@@ -179,7 +220,7 @@ pub(super) fn capture(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(sql(Reopen))?;
-    if schema(&check).map_err(sql(Reopen))? != count {
+    if snapshot_info(&check).map_err(sql(Reopen))? != expected {
         return Err(fail(Reopen, Reason::Invalid));
     }
     check.close().map_err(|(_, e)| sql(Close)(e))?;
@@ -361,4 +402,123 @@ fn untrusted_view_never_invokes_fixture_function() {
         assert_eq!(classify(&error), Reason::Compatibility);
         assert!(!called.load(Ordering::Acquire));
     });
+}
+
+#[test]
+fn r09_step_failure() {
+    super::tests::fixture(|dir, dst| {
+        let src = dir.join("db");
+        Connection::open(&src)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(zeroblob(1048576))")
+            .unwrap();
+        let mut n = 0;
+        let result = capture(
+            "r",
+            &src,
+            dst,
+            || {
+                n += 1;
+                if n == 2 {
+                    fs::create_dir(dst.with_file_name("new-journal")).unwrap();
+                }
+                false
+            },
+            |_| panic!("unexpected reopen"),
+        );
+        eprintln!("step {result:?}");
+        assert!(matches!(
+            result,
+            Err(Failure::Sqlite(Issue {
+                stage: Stage::Backup,
+                primary: Some(_),
+                ..
+            }))
+        ));
+    });
+}
+
+#[test]
+fn r09_truncated_empty_schema() {
+    super::tests::fixture(|dir, dst| {
+        let src = dir.join("db");
+        Connection::open(&src)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=42")
+            .unwrap();
+        assert!(src.metadata().unwrap().len() >= 512);
+        let result = capture(
+            "r",
+            &src,
+            dst,
+            || false,
+            |p| File::options().write(true).open(p)?.set_len(0),
+        );
+        eprintln!(
+            "truncated {result:?}, size {}",
+            dst.metadata().unwrap().len()
+        );
+        assert!(matches!(
+            result,
+            Err(Failure::Sqlite(Issue {
+                stage: Stage::Reopen,
+                ..
+            }))
+        ));
+    });
+}
+
+#[test]
+fn r09_intact_empty_schema() {
+    super::tests::fixture(|dir, dst| {
+        let src = dir.join("db");
+        Connection::open(&src)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=42")
+            .unwrap();
+        capture("r", &src, dst, || false, |_| Ok(())).unwrap();
+        let check = open(dst, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            check
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
+fn reject_partial_page_and_same_length_version_loss() {
+    for truncate in [true, false] {
+        super::tests::fixture(|dir, dst| {
+            let src = dir.join("db");
+            Connection::open(&src)
+                .unwrap()
+                .execute_batch("PRAGMA page_size=8192; PRAGMA user_version=42")
+                .unwrap();
+            let result = capture(
+                "resource",
+                &src,
+                dst,
+                || false,
+                |p| {
+                    let f = File::options().write(true).open(p)?;
+                    if truncate {
+                        f.set_len(f.metadata()?.len() - 1)
+                    } else {
+                        use std::os::unix::fs::FileExt;
+                        f.write_all_at(&[0; 4], 60)
+                    }
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(Failure::Sqlite(Issue {
+                    stage: Stage::Reopen,
+                    reason: Reason::Invalid,
+                    ..
+                }))
+            ));
+        });
+    }
 }
