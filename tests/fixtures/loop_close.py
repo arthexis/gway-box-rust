@@ -1,4 +1,5 @@
 """Run the Rust closure fixture against a throwaway partitioned loop image."""
+import errno
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,13 @@ def wait_detached(sysfs, image):
             current = (sysfs / "loop/backing_file").read_text().rstrip("\n")
         except FileNotFoundError:
             return
+        except OSError as error:
+            if error.errno != errno.ENODEV:
+                raise
+            # The attribute can be visible after its backing device is gone.
+            # Wait for removal rather than attaching during teardown.
+            time.sleep(0.05)
+            continue
         if current != str(image):
             raise RuntimeError("loop was rebound while waiting for detach")
         time.sleep(0.05)

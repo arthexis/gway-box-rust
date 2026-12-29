@@ -1,4 +1,5 @@
 """Bounded policy trials with real IO and CPU contention in a disposable VM."""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
@@ -8,7 +9,7 @@ import os
 from pathlib import Path
 import random
 import re
-import subprocess
+import resource
 import sys
 import tempfile
 import threading
@@ -17,11 +18,11 @@ from collections import Counter
 
 from image_layout import compose, identity, run
 from loop_close import attached_image, wait_partitions
+from pressure_campaign import CONTROL, POLICIES, REPETITIONS, summarize, trial_order, validate_row
 
 SEED = 47841
 CHUNK = 64 * 1024
 PAYLOAD_BYTES = 2 * 1024 * 1024
-POLICIES = ("reference", "stop50", "stop70", "stop75", "hysteresis", "adaptive")
 WINDOW_MS = 100
 LOAD_SECONDS = 1.6
 MAX_SECONDS = 12
@@ -95,47 +96,50 @@ class Pacing:
         return permit
 
 
-def cpu_load(start, stop, payload, cpu):
+def cpu_load(start, stop, payload, cpu, deadline):
     os.sched_setaffinity(0, {cpu})
     start.wait()
-    until = time.monotonic() + LOAD_SECONDS
+    started = time.monotonic()
     hashes = 0
-    while time.monotonic() < until and not stop.is_set():
+    while time.monotonic() < deadline[0] and not stop.is_set():
         hashlib.sha256(payload).digest()
         hashes += 1
-    return hashes
+    return hashes, time.monotonic() - started
 
 
-def block_load(start, stop, file, payload):
+def block_load(start, stop, file, payload, deadline):
     writes = 0
     # Preallocated before the measurement. Repeated data syncs contend on ext4.
     with file.open("r+b", buffering=0) as stream:
         start.wait()
-        until = time.monotonic() + LOAD_SECONDS
-        while time.monotonic() < until and not stop.is_set():
+        started = last = time.monotonic()
+        while time.monotonic() < deadline[0] and not stop.is_set():
             stream.seek((writes % 8) * len(payload))
-            stream.write(payload)
+            if stream.write(payload) != len(payload):
+                raise RuntimeError("short competing write")
             os.fdatasync(stream.fileno())
             writes += 1
+            last = time.monotonic()
             stop.wait(0.01)
-    return writes
+    return writes, last - started
 
 
-def service(start, stop, file, cpu):
+def service(start, stop, file, cpu, deadline):
     os.sched_setaffinity(0, {cpu})
     latency = []
     with file.open("rb", buffering=0) as stream:
         start.wait()
-        next_at = time.monotonic()
-        while not stop.is_set():
+        started = last = next_at = time.monotonic()
+        while next_at < deadline[0] and not stop.is_set():
             if stop.wait(max(0, next_at - time.monotonic())):
                 break
             stream.seek(0)
             if len(stream.read(4096)) != 4096:
                 raise RuntimeError("short reference-service read")
-            latency.append((time.monotonic() - next_at) * 1000)
+            last = time.monotonic()
+            latency.append((last - next_at) * 1000)
             next_at += 0.02
-    return latency
+    return latency, last - started
 
 
 def percentile(values, fraction):
@@ -162,7 +166,22 @@ def update_peaks(peaks, observation):
         keep("io_psi_full_stall_pct", observation["io_psi"]["full_stall_pct"])
 
 
-def trial(box, devices, sequence, source, destination, expected, payload, policy):
+def child_cpu_seconds():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def verify_epoch(writer, expected):
+    writer.flush()
+    os.fdatasync(writer.fileno())
+    writer.seek(0)
+    if hashlib.file_digest(writer, "sha256").hexdigest() != expected:
+        raise RuntimeError("completed copy epoch failed integrity check")
+    writer.seek(0)
+    writer.truncate()
+
+
+def trial(box, devices, sequence, source, destination, expected, payload, policy, seconds):
     target = destination / "output"
     stress = destination / "stress"
     probe = destination / "probe"
@@ -172,67 +191,115 @@ def trial(box, devices, sequence, source, destination, expected, payload, policy
             file.flush()
             os.fdatasync(file.fileno())
 
-    pacer = Pacing(policy)
+    telemetry = policy != CONTROL
+    pacer = Pacing(policy) if telemetry else None
     observations = {str(n): Counter() for n in (50, 70, 75)}
     peaks = {}
-    copied = paused = windows = 0
+    copied = offset = epochs = paused = windows = 0
+    telemetry_wall = telemetry_window = covered_window = verification = 0.0
+    sampled = 0
+    peak_staging = 0
+    deadline = [0.0]
     starts = threading.Event()
     stop = threading.Event()
     cpu = min(os.sched_getaffinity(0))
     with ThreadPoolExecutor(max_workers=3) as pool:
-        cpu_worker = pool.submit(cpu_load, starts, stop, payload, cpu)
-        block_worker = pool.submit(block_load, starts, stop, stress, payload)
-        service_worker = pool.submit(service, starts, stop, probe, cpu)
-        with source.open("rb", buffering=0) as reader, target.open("xb") as writer:
+        cpu_worker = pool.submit(cpu_load, starts, stop, payload, cpu, deadline)
+        block_worker = pool.submit(block_load, starts, stop, stress, payload, deadline)
+        service_worker = pool.submit(service, starts, stop, probe, cpu, deadline)
+        with source.open("rb", buffering=0) as reader, target.open("x+b") as writer:
             try:
                 os.posix_fadvise(reader.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                 before = block_totals(devices, sequence)
                 start = time.monotonic()
+                stop_at = start + (seconds or MAX_SECONDS)
+                deadline[0] = start + (seconds or LOAD_SECONDS)
+                telemetry_cpu = child_cpu_seconds()
                 starts.set()
-                while copied < PAYLOAD_BYTES and time.monotonic()-start < MAX_SECONDS:
-                    observation = sample(box, devices)
-                    update_peaks(peaks, observation)
-                    for group in observation["comparisons"]:
-                        key = str(group["limits"]["iowait_pct"])
-                        reasons = sorted({f"{r['resource']}:{r['metric']}" for r in group["coincident_reasons"]})
-                        observations[key]["+".join(reasons) or "clear"] += 1
-                    budget = pacer.permit(observation)
+                while (seconds or copied < PAYLOAD_BYTES) and time.monotonic() < stop_at:
+                    sample_start = time.monotonic()
+                    if telemetry:
+                        observation = sample(box, devices)
+                        observed = observation["window_ms"] / 1000
+                        telemetry_wall += time.monotonic() - sample_start
+                        telemetry_window += observed
+                        if time.monotonic() >= stop_at:
+                            break
+                        sampled += 1
+                        if (all(row["iowait_pct"] is not None for row in observation["logical_cpus"])
+                                and all(observation[role] is not None for role in ("source", "destination"))):
+                            covered_window += observed
+                        update_peaks(peaks, observation)
+                        for group in observation["comparisons"]:
+                            key = str(group["limits"]["iowait_pct"])
+                            reasons = sorted({f"{r['resource']}:{r['metric']}" for r in group["coincident_reasons"]})
+                            observations[key]["+".join(reasons) or "clear"] += 1
+                        budget = pacer.permit(observation)
+                    else:
+                        # Matched ungated reference with the same sampling cadence.
+                        time.sleep(WINDOW_MS / 1000)
+                        if time.monotonic() >= stop_at:
+                            break
+                        budget = 8
                     windows += 1
                     paused += int(budget == 0)
                     data = reader.read(budget * CHUNK) if budget else b""
-                    writer.write(data)
+                    if writer.write(data) != len(data):
+                        raise RuntimeError("short payload write")
                     copied += len(data)
+                    offset += len(data)
+                    peak_staging = max(peak_staging, offset)
+                    if seconds and offset == PAYLOAD_BYTES:
+                        check_start = time.monotonic()
+                        verify_epoch(writer, expected)
+                        verification += time.monotonic() - check_start
+                        epochs += 1
+                        offset = 0
+                        os.posix_fadvise(reader.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                        reader.seek(0)
+                telemetry_cpu = child_cpu_seconds() - telemetry_cpu
                 writer.flush()
                 os.fdatasync(writer.fileno())
                 elapsed = time.monotonic() - start
             finally:
                 stop.set()
                 starts.set()
-        cpu_cycles = cpu_worker.result()
-        block_writes = block_worker.result()
-        latencies = service_worker.result()
+        cpu_cycles, cpu_coverage = cpu_worker.result()
+        block_writes, block_coverage = block_worker.result()
+        latencies, probe_coverage = service_worker.result()
 
     counters = block_delta(before, block_totals(devices, sequence))
     with target.open("rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
     with source.open("rb") as f:
-        valid_prefix = hashlib.sha256(f.read(copied)).hexdigest()
-    if sha != valid_prefix or (copied == PAYLOAD_BYTES and sha != expected):
+        valid_prefix = hashlib.sha256(f.read(offset)).hexdigest()
+    if sha != valid_prefix or (offset == PAYLOAD_BYTES and sha != expected):
         raise RuntimeError("copied data failed integrity check")
     for path in (target, stress, probe):
         path.unlink()
-    return {
-        "policy": policy, "seed": SEED, "complete": copied == PAYLOAD_BYTES,
+    return validate_row({
+        "policy": policy, "seed": SEED,
+        "complete": (epochs > 0 if seconds else copied == PAYLOAD_BYTES),
+        "duration_target_s": seconds, "verified_epochs": epochs,
+        "verified_final_prefix_bytes": offset, "peak_output_file_bytes": peak_staging,
+        "epoch_sync_verify_seconds": verification,
+        "telemetry_wall_s": telemetry_wall, "telemetry_observed_window_s": telemetry_window,
+        "telemetry_excess_wall_s": max(0, telemetry_wall - telemetry_window),
+        "telemetry_child_cpu_s": telemetry_cpu,
         "useful_bytes": copied, "block_bytes": counters, "copy_sync_seconds": elapsed,
         "useful_mib_per_second": copied / 2**20 / elapsed, "sha256": sha,
         "cpu_hashes": cpu_cycles, "competing_writes": block_writes,
+        "competing_payload_bytes": block_writes * len(payload),
+        "coverage_seconds": {"cpu": cpu_coverage, "block": block_coverage,
+                             "probe": probe_coverage, "telemetry": covered_window},
         "probe_count": len(latencies), "probe_p50_ms": percentile(latencies, 0.5),
         "probe_p95_ms": percentile(latencies, 0.95),
-        "observed_peaks": peaks, "sample_windows": windows, "paused_windows": paused, "reason_sets": observations,
-    }
+        "observed_peaks": peaks, "sample_windows": sampled, "pacing_windows": windows,
+        "paused_windows": paused, "reason_sets": observations,
+    })
 
 
-def benchmark(box, image, directory):
+def benchmark(box, image, directory, seconds, repetitions, timed_smoke):
     expected_image = identity(image)
     node = run("losetup", "--find", "--show", "--partscan", image).decode().strip()
     if not re.fullmatch(r"/dev/loop[0-9]+", node):
@@ -257,18 +324,40 @@ def benchmark(box, image, directory):
                 file.flush()
                 os.fdatasync(file.fileno())
             expected = hashlib.sha256(payload).hexdigest()
+            all_results = []
             policies = list(POLICIES)
             rng.shuffle(policies)
-            print(json.dumps({"seed": SEED, "order": policies, "expected_sha256": expected}), flush=True)
-            for policy in policies:
-                outcome = trial(box,devices,sequence,source,target_mount,expected,payload[:128*1024],policy)
-                print(json.dumps(outcome,sort_keys=True),flush=True)
-                if policy == "reference" and (
-                    not outcome["complete"] or outcome["competing_writes"] == 0
-                    or outcome["cpu_hashes"] == 0 or outcome["probe_count"] == 0
-                    or outcome["block_bytes"]["destination"]["written_bytes"] == 0
-                ):
-                    raise RuntimeError("reference trial did not exercise all workload paths")
+            for repetition in range(repetitions):
+                order = trial_order(policies, repetition, paired=bool(seconds))
+                print(json.dumps({"seed": SEED, "repetition": repetition + 1,
+                                  "order": order, "expected_sha256": expected}), flush=True)
+                results = []
+                for policy in order:
+                    outcome = trial(box, devices, sequence, source, target_mount,
+                                    expected, payload[:128*1024], policy, seconds)
+                    outcome["repetition"] = repetition + 1
+                    print(json.dumps(outcome, sort_keys=True), flush=True)
+                    results.append(outcome)
+                if not seconds:
+                    require_reference(next(row for row in results if row["policy"] == "reference"))
+                all_results.extend(results)
+            if timed_smoke:
+                result = trial(box, devices, sequence, source, target_mount,
+                               expected, payload[:128*1024], "reference", 1.5)
+                require_reference(result)
+                if result["verified_epochs"] < 2 or result["copy_sync_seconds"] < 1.5:
+                    raise RuntimeError("timed smoke did not cover repeated epochs")
+                control = trial(box, devices, sequence, source, target_mount,
+                                expected, payload[:128*1024], CONTROL, 1.5)
+                require_reference(control)
+                if control["sample_windows"] or control["telemetry_child_cpu_s"] != 0:
+                    raise RuntimeError("control unexpectedly sampled telemetry")
+                print(json.dumps({"timed_smoke": result, "timed_control": control}, sort_keys=True), flush=True)
+            if seconds:
+                summary = summarize(all_results)
+                print(json.dumps({"summary": summary}, sort_keys=True), flush=True)
+                if not summary["sufficient"]:
+                    raise RuntimeError("insufficient valid trials or matched telemetry pairs")
     finally:
         if int((sysfs / "diskseq").read_text()) != sequence:
             raise RuntimeError("refusing to detach a different loop attachment")
@@ -276,14 +365,29 @@ def benchmark(box, image, directory):
         run("losetup","--detach",node)
 
 
+def require_reference(outcome):
+    if (not outcome["valid"]
+            or outcome["block_bytes"]["destination"]["written_bytes"] == 0):
+        raise RuntimeError("reference trial did not exercise all workload paths")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("box", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--seconds", type=int, choices=(60, 90, 120),
+                      help="fixed-duration trial, six balanced repetitions per policy")
+    mode.add_argument("--timed-smoke", action="store_true",
+                      help="also check repeated epochs in one short fixed-duration trial")
+    args = parser.parse_args()
     if os.geteuid() != 0 or int(os.environ["BOX_TEST_PARENT_MNT"]) == os.stat("/proc/self/ns/mnt").st_ino:
         raise RuntimeError("run only in a disposable private mount namespace")
-    box = Path(sys.argv[1]).resolve(strict=True)
+    box = args.box.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="box-pressure-vm-") as scratch:
         directory = Path(scratch).resolve()
         compose(directory)
-        benchmark(box,directory / "candidate.img",directory)
+        benchmark(box, directory / "candidate.img", directory, args.seconds,
+                  REPETITIONS if args.seconds else 1, args.timed_smoke)
 
 
 if __name__ == "__main__":
