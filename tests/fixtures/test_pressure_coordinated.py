@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from pressure_vm import attribute_auxiliary
 from pressure_coordinated import Coverage, Sampler, cgroups, delta, disk_delta, io_stat, psi
 
 
@@ -65,6 +66,23 @@ class CoverageTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "overlapping"):
                 cgroups(["fixture.service"])
+
+
+class AuxiliaryAttributionTest(unittest.TestCase):
+    def test_parent_layer_is_independent_and_respects_the_pause(self):
+        def window(phase, parent, partition):
+            return {"phase": phase, "cgroup_io": {
+                "aux": {"7:0": {"wbytes": parent}, "7:2": {"wbytes": partition}},
+                "competitor": {"7:0": {"wbytes": 4000}, "7:2": None},
+            }}
+
+        report = {"devices": {"destination": {"dev": "7:2", "parent_dev": "7:0"}},
+                  "windows": [window("copy_before", 0, 0), window("pause", 512, 256),
+                              window("mixed", 4096, 4096)]}
+        self.assertEqual(attribute_auxiliary(report, "aux", {"bytes": 512})["matched_layers"], ["7:0"])
+        self.assertFalse(attribute_auxiliary(report, "aux", {"bytes": 768})["qualified"])
+        report["windows"][0] = window("copy_before", 512, 0)
+        self.assertFalse(attribute_auxiliary(report, "aux", {"bytes": 512})["qualified"])
 
 
 if __name__ == "__main__":
