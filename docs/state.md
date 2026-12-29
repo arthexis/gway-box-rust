@@ -313,3 +313,29 @@ Both native CI jobs require the kernel fixture. For local reproduction
 run the ignored `copy_lab::media_close::linux::kernel_sync_and_unmount`
 case in a new private mount namespace, with BOX_TEST_PARENT_MNT set to
 the original namespace inode from `stat -Lc %i /proc/self/ns/mnt`.
+
+## P4e loop-backed closure fixture
+
+The image fixture creates a regular DOS-partitioned file with FAT32
+firmware and ext4 root. A disposable Linux runner attaches the image
+with partition discovery and verifies both filesystem types. The
+Rust test mounts them inside a child private namespace. It uses the
+same supervisor entrypoint and archive as the tmpfs fixture.
+
+The loop adapter correlates the regular backing inode, size, kernel
+disk sequence, partition device numbers and current mount IDs. It
+checks sysfs for the expected backing file and zero offset and size
+limit. The admitted target binds the backing fingerprint and disk
+sequence to both mounts. A reused loop name with a new sequence or
+a replaced backing pathname fails inspection. It flushes each filesystem
+and uses ordinary unmount. Successful confirmation requires the same
+attachment with the two mounts absent. After an EBUSY receipt, releasing
+the descriptor and replaying the same job cannot retry the unmount.
+
+The CI driver releases only the disposable loop attachment after checking
+its identity. Run the driver on a disposable Linux VM with root and loop
+access using `sudo python3 -E -s tests/fixtures/loop_close.py <test-harness>`.
+The Rust fixture restricts its evidence to its private namespace and
+cooperating test processes. Hardware serial and topology, competing
+mount namespaces, device caches, hotplug and physical removal or boot
+still require validation on separately authorized hardware.
