@@ -34,7 +34,7 @@ pub fn launch(mut intent: Intent) -> io::Result<(Receipt, Launch)> {
 
 struct Systemd;
 
-fn submission(id: JobId) -> Command {
+pub(crate) fn transient(id: JobId) -> Command {
     let hex = id.hex();
     // Limit the manager client only. The service belongs to the system manager.
     let mut cmd = Command::new("/usr/bin/timeout");
@@ -57,8 +57,13 @@ fn submission(id: JobId) -> Command {
             "--property=Restart=no",
             "--property=KillMode=control-group",
         ])
-        .arg(format!("--unit=gway-box-sim-{hex}.service"))
-        .args(["--", WORKER, "simulate-worker", &hex]);
+        .arg(format!("--unit=gway-box-sim-{hex}.service"));
+    cmd
+}
+
+fn submission(id: JobId) -> Command {
+    let mut cmd = transient(id);
+    cmd.args(["--", WORKER, "simulate-worker", &id.hex()]);
     cmd
 }
 

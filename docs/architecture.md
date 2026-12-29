@@ -52,12 +52,13 @@ explicit cancellation. Use one streaming writer with bounded buffers. Measure
 host contention before tuning Nice or IOWeight. Keep normal system-wide
 resource protections. Progress and stall detection belong to Box.
 
-The command test inspects the submission arguments only. Before integration,
-hold a fixture worker open, inspect the service and ancestor cgroups, stop
-the submitting client and Remote, and verify continued worker progress.
-Check memory, CPU and runtime limits on the effective hierarchy. Observe
-active, failed and collected units and read the same receipt after collection.
-The client timeout does not bound directory lock waits or filesystem I/O.
+The [P1c laboratory](state.md#p1c-transient-service-laboratory) runs
+transient services on disposable CI hosts. The synthetic launcher exits
+normally. Its sibling worker remains active until release or cancellation.
+Before integration, separately verify real Remote termination and its
+actual slice hierarchy, including any shared ancestor limits. Exercise
+failed units too. The client timeout does not bound directory lock waits
+or filesystem I/O.
 
 ## Minimal durable state
 

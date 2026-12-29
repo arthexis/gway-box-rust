@@ -41,3 +41,15 @@ jobs:
         run: |
           cargo build --release --locked --target-dir target/rebuild
           cmp target/release/gway-box target/rebuild/release/gway-box
+      - name: Verify transient handoff on disposable systemd runner
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat /proc/1/comm)" = systemd
+          test -f /sys/fs/cgroup/cgroup.controllers
+          harness=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -er 'select(.executable != null) | .executable')
+          case_name=supervisor::tests::systemd_lab::handoff
+          "$harness" --ignored --list | grep -Fx "$case_name: test"
+          sudo -n timeout 90s "$harness" --ignored --exact "$case_name" --nocapture
