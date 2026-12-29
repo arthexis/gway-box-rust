@@ -69,20 +69,62 @@ class CoverageTest(unittest.TestCase):
 
 
 class AuxiliaryAttributionTest(unittest.TestCase):
-    def test_parent_layer_is_independent_and_respects_the_pause(self):
-        def window(phase, parent, partition):
-            return {"phase": phase, "cgroup_io": {
-                "aux": {"7:0": {"wbytes": parent}, "7:2": {"wbytes": partition}},
-                "competitor": {"7:0": {"wbytes": 4000}, "7:2": None},
-            }}
+    @staticmethod
+    def window(phase, parent, partition):
+        return {"phase": phase, "cgroup_io": {
+            "aux": {"7:0": parent, "7:2": partition},
+            "competitor": {"7:0": {"wbytes": 4000}, "7:2": None},
+        }}
 
-        report = {"devices": {"destination": {"dev": "7:2", "parent_dev": "7:0"}},
-                  "windows": [window("copy_before", 0, 0), window("pause", 512, 256),
-                              window("mixed", 4096, 4096)]}
-        self.assertEqual(attribute_auxiliary(report, "aux", {"bytes": 512})["matched_layers"], ["7:0"])
-        self.assertFalse(attribute_auxiliary(report, "aux", {"bytes": 768})["qualified"])
-        report["windows"][0] = window("copy_before", 512, 0)
-        self.assertFalse(attribute_auxiliary(report, "aux", {"bytes": 512})["qualified"])
+    def setUp(self):
+        self.report = {
+            "devices": {"destination": {"dev": "7:2", "parent_dev": "7:0"}},
+            "coverage": {phase: {"core": {"expected": 1}} for phase in ("copy_before", "pause")},
+            "windows": [
+                self.window("copy_before", {"wbytes": 0}, None),
+                self.window("pause", {"wbytes": 512}, None),
+                self.window("mixed", {"wbytes": 4096}, {"wbytes": 4096}),
+            ],
+        }
+
+    def attribution(self, payload=512):
+        return attribute_auxiliary(self.report, "aux", {"bytes": payload})
+
+    def test_observed_zero_qualifies_parent_only(self):
+        result = self.attribution()
+        self.assertEqual(result["before_wbytes_by_layer"], {"7:0": 0, "7:2": None})
+        self.assertEqual(result["matched_layers"], ["7:0"])
+        self.assertFalse(self.attribution(768)["qualified"])
+        self.report["windows"][0] = self.window("copy_before", {"wbytes": 512}, None)
+        self.assertFalse(self.attribution()["qualified"])
+
+    def test_null_row_or_missing_wbytes_does_not_imply_zero(self):
+        for index, (phase, field) in enumerate(
+            (("copy_before", "before_wbytes_by_layer"), ("pause", "pause_wbytes_by_layer"))
+        ):
+            original = self.report["windows"][index]
+            for row in (None, {"rios": 1}, {"wbytes": None}):
+                with self.subTest(phase=phase, row=row):
+                    self.report["windows"][index] = self.window(phase, row, None)
+                    result = self.attribution()
+                    self.assertIsNone(result[field]["7:0"])
+                    self.assertFalse(result["qualified"])
+            self.report["windows"][index] = original
+
+    def test_absent_or_partial_window_coverage_does_not_qualify(self):
+        for index, (phase, field) in enumerate(
+            (("copy_before", "before_wbytes_by_layer"), ("pause", "pause_wbytes_by_layer"))
+        ):
+            with self.subTest(phase=phase):
+                original = self.report["windows"].pop(index)
+                result = self.attribution()
+                self.assertIsNone(result[field]["7:0"])
+                self.assertFalse(result["qualified"])
+                self.report["windows"].insert(index, original)
+                self.report["coverage"][phase]["core"]["expected"] = 2
+                self.assertIsNone(self.attribution()[field]["7:0"])
+                self.assertFalse(self.attribution()["qualified"])
+                self.report["coverage"][phase]["core"]["expected"] = 1
 
 
 if __name__ == "__main__":

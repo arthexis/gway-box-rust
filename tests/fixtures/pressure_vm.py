@@ -237,18 +237,24 @@ def read_outcome(process):
 def attribute_auxiliary(report, unit, evidence):
     device = report["devices"]["destination"]
     layers = {device["dev"], device["parent_dev"]}
-    before = {layer: 0 for layer in layers}
-    during = dict(before)
-    for window in report["windows"]:
-        counters = window["cgroup_io"][unit]
-        if window["phase"] not in ("copy_before", "pause"):
-            continue
-        totals = during if window["phase"] == "pause" else before
-        for layer in layers:
-            if counters[layer] is not None:
-                totals[layer] += counters[layer].get("wbytes", 0)
+    def covered_wbytes(phase, layer):
+        expected = report["coverage"][phase]["core"]["expected"]
+        deltas = []
+        for window in report["windows"]:
+            if window["phase"] != phase:
+                continue
+            row = window["cgroup_io"].get(unit, {}).get(layer)
+            if row is not None and row.get("wbytes") is not None:
+                deltas.append(row["wbytes"])
+        if expected > 0 and len(deltas) == expected:
+            return sum(deltas)
+        return None
+
+    before = {layer: covered_wbytes("copy_before", layer) for layer in layers}
+    during = {layer: covered_wbytes("pause", layer) for layer in layers}
     matched = sorted(layer for layer in layers
-                     if evidence["bytes"] > 0 and during[layer] >= evidence["bytes"] and before[layer] == 0)
+                     if before[layer] == 0 and during[layer] is not None
+                     and 0 < evidence["bytes"] <= during[layer])
     return {"unit": unit, "known_payload_bytes": evidence["bytes"],
             "before_wbytes_by_layer": before, "pause_wbytes_by_layer": during,
             "matched_layers": matched, "qualified": bool(matched)}
