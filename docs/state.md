@@ -79,6 +79,25 @@ Require both the worker unit and cgroup to disappear before reopening the
 archived result. This does not test real Remote admission, power loss,
 host reboot, or any media operation.
 
+The synthetic launcher logs the time taken by start() before waiting for
+the worker to reach Inspecting. This test-only rendezvous records MainPID
+before launcher exit. The controller checks the same PID after collection.
+It also reads the shared system.slice CPU and memory caps and requires
+headroom above the artificial launcher limits. A local max value alone
+cannot rule out inherited limits. Host capacity and contention still apply.
+
+The initial hosted run [52441046157](https://github.com/arthexis/gway-box-rust/actions/runs/52441046157)
+reported launcher service runtimes of 21 and 24 ms on x86_64 and 20 and
+9 ms on ARM64 (normal and discarded acknowledgement). These are individual
+service observations from before the rendezvous, not API latency estimates.
+Both workers reported CPU and memory max and RuntimeMaxUSec infinity.
+Neither case waited out the 15 s limit or killed a real Remote process.
+
+On controller panic the test attempts bounded stops of just its two named
+units. A hard kill can skip unwinding and leave temporary files until VM
+disposal. Keep the test confined to disposable hosted runners. Do not
+extrapolate cleanup after an abrupt controller loss from a successful run.
+
 ## P1b recovery evidence
 
 A cancellation can finish before a positive queue acknowledgement. The

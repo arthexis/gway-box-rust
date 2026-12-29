@@ -76,6 +76,45 @@ fn budgets(unit: &str, pid: u32, launcher: bool) {
     }
 }
 
+// The two unit paths are direct children of system.slice. Check the shared
+// parent too, so an identical or tighter inherited cap cannot mask the result.
+fn shared_limits() {
+    let read = |key: &str| {
+        fs::read_to_string(Path::new("/sys/fs/cgroup/system.slice").join(key))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let cpu = read("cpu.max");
+    let memory = read("memory.max");
+    println!("/system.slice cpu.max={cpu} memory.max={memory}");
+    let (quota, period) = cpu.split_once(' ').unwrap();
+    if quota != "max" {
+        assert!(quota.parse::<u128>().unwrap() * 4 > period.parse::<u128>().unwrap());
+    }
+    if memory != "max" {
+        assert!(memory.parse::<u64>().unwrap() > 134217728);
+    }
+}
+
+// Best effort on controller panic. Normal collection is always checked first.
+struct Cleanup<'a> {
+    launcher: &'a str,
+    worker: &'a str,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            for unit in [self.launcher, self.worker] {
+                let _ = Command::new("/usr/bin/timeout")
+                    .args(["--kill-after=1s", "5s", "/usr/bin/systemctl", "stop", unit])
+                    .status();
+            }
+        }
+    }
+}
+
 fn participant(role: &str) {
     let root = env::current_dir().unwrap();
     let s = Supervisor::open(&root, BOOT).unwrap();
@@ -96,6 +135,7 @@ fn participant(role: &str) {
         std::process::id(),
         true,
     );
+    let started = Instant::now();
     let (receipt, launch) = s
         .start(request, &|job| {
             assert_eq!(s.status(job)?.phase, Phase::Admitted);
@@ -121,7 +161,20 @@ fn participant(role: &str) {
             Launch::Queued
         }
     );
-    println!("launcher returned {launch:?} for {}", id.hex());
+    println!(
+        "launcher returned {launch:?} for {} in {:?}",
+        id.hex(),
+        started.elapsed()
+    );
+    // Only the test participant waits, after start has already returned.
+    wait_for("overlapping worker", || {
+        s.status(id).unwrap().phase == Phase::Inspecting
+    });
+    let worker = format!("gway-box-sim-{}.service", id.hex());
+    let pid = property(&worker, "MainPID").parse::<u32>().unwrap();
+    assert!(pid > 1);
+    fs::write(root.join("worker-pid"), pid.to_string()).unwrap();
+    println!("worker PID {pid} before launcher exit");
 }
 
 #[test]
@@ -141,7 +194,11 @@ fn handoff() {
             let id = request.receipt.job;
             let launcher = format!("box-launch-{}.service", id.hex());
             let worker = format!("gway-box-sim-{}.service", id.hex());
-            // Only the test controller waits, and only for its short simulated Remote call.
+            let _cleanup = Cleanup {
+                launcher: &launcher,
+                worker: &worker,
+            };
+            // The controller waits for the synthetic launcher, never for a backup.
             let result = Command::new("systemd-run")
                 .args([
                     "--system",
@@ -168,6 +225,12 @@ fn handoff() {
             });
             let pid = property(&worker, "MainPID").parse::<u32>().unwrap();
             assert!(pid > 1);
+            assert_eq!(
+                fs::read_to_string(s.root.join("worker-pid")).unwrap(),
+                pid.to_string()
+            );
+            println!("worker PID {pid} after launcher collection");
+            shared_limits();
             budgets(&worker, pid, false);
             let (duplicate, launch) = s
                 .start(request, &|_| panic!("duplicate submission"))
