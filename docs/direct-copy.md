@@ -107,7 +107,7 @@ The CI participant checks its real, effective, saved and filesystem UIDs
 against the non-root fixture owner. While rsync is active, the controller
 checks the stored destination identity against the actual directory and
 checks its owner. Only the synthetic submission needs existing sudo access.
-The laboratory does not open or diagnose SQLite databases.
+The P3a handoff fixture has no databases. See the separate [SQLite lab](sqlite.md).
 
 ### Future restore acceptance
 
