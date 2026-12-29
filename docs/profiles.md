@@ -67,9 +67,12 @@ Neither an error nor revision overflow should replace the current snapshot.
 
 ## P1a validation findings
 
-The following synthetic probes are separate from the passing suite.
-Start each from a fresh example. Retest these before accepting strict
-snapshot validation.
+The original probes now run in [profile validation tests](../tests/profile_validation.rs).
+Construct device IDs with `DeviceId::try_from(String)`. Device and resource
+IDs reject blank values and Unicode control characters. Profile, template,
+rule and override records require objects. Selection values are strings.
+Before replacement, apply() checks the current snapshot with effective()
+because path equality alone can hide invalid syntax.
 
 | Probe | Observed in the first P1a implementation | Expected boundary |
 | --- | --- | --- |

@@ -1,52 +1,118 @@
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub enum Selection {
     Include,
     Exclude,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rule {
-    pub path: PathBuf,
-    pub selection: Selection,
-    pub required: bool,
+impl TryFrom<String> for Selection {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "Include" => Ok(Self::Include),
+            "Exclude" => Ok(Self::Exclude),
+            _ => Err("invalid selection"),
+        }
+    }
 }
 
-/// Keys are stable resource IDs. The full previous template is the merge base.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Template {
-    pub version: String,
-    #[serde(deserialize_with = "unique_rules")]
-    pub rules: BTreeMap<String, Rule>,
+// Derived struct decoders also accept positional arrays. Require a map first,
+// then let serde handle named fields and duplicate/unknown field errors.
+macro_rules! object {
+    ($(#[$attr:meta])* pub struct $name:ident {
+        $($(#[$field_attr:meta])* pub $field:ident: $ty:ty,)+
+    }) => {
+        $(#[$attr])*
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+        pub struct $name { $(pub $field: $ty,)+ }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+                struct Named;
+                impl<'de> Visitor<'de> for Named {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str(concat!(stringify!($name), " object"))
+                    }
+                    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<$name, M::Error> {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Fields { $($(#[$field_attr])* $field: $ty,)+ }
+                        let Fields { $($field,)+ } = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                        Ok($name { $($field,)+ })
+                    }
+                }
+                input.deserialize_map(Named)
+            }
+        }
+    };
 }
 
-/// Missing fields inherit. Explicit decisions survive equality with the default.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Override {
-    pub path: Option<PathBuf>,
-    pub selection: Option<Selection>,
+object! {
+    pub struct Rule {
+        pub path: PathBuf,
+        pub selection: Selection,
+        pub required: bool,
+    }
+}
+
+object! {
+    /// Keys are stable resource IDs. The full previous template is the merge base.
+    pub struct Template {
+        pub version: String,
+        #[serde(deserialize_with = "unique_rules")]
+        pub rules: BTreeMap<String, Rule>,
+    }
+}
+
+object! {
+    /// Missing fields inherit. Explicit decisions survive equality with the default.
+    #[derive(Default)]
+    pub struct Override {
+        pub path: Option<PathBuf>,
+        pub selection: Option<Selection>,
+    }
+}
+
+object! {
+    pub struct Profile {
+        pub device: DeviceId,
+        pub revision: u64,
+        pub base: Template,
+        #[serde(deserialize_with = "unique_rules")]
+        pub overrides: BTreeMap<String, Override>,
+        #[serde(deserialize_with = "unique_rules")]
+        pub local: BTreeMap<String, Rule>,
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.chars().any(char::is_control)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
-    pub device: DeviceId,
-    pub revision: u64,
-    pub base: Template,
-    #[serde(deserialize_with = "unique_rules")]
-    pub overrides: BTreeMap<String, Override>,
-    #[serde(deserialize_with = "unique_rules")]
-    pub local: BTreeMap<String, Rule>,
+#[serde(try_from = "String")]
+pub struct DeviceId(String);
+
+impl TryFrom<String> for DeviceId {
+    type Error = &'static str;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        valid_id(&id).then_some(Self(id)).ok_or("invalid device ID")
+    }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DeviceId(pub String);
+impl DeviceId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 // serde_json's normal map decoder silently replaces duplicate resource IDs.
 fn unique_rules<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -63,7 +129,10 @@ fn unique_rules<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
             mut map: M,
         ) -> Result<Self::Value, M::Error> {
             let mut rules = BTreeMap::new();
-            while let Some((id, value)) = map.next_entry()? {
+            while let Some((id, value)) = map.next_entry::<String, T>()? {
+                if !valid_id(&id) {
+                    return Err(serde::de::Error::custom("invalid resource ID"));
+                }
                 if rules.insert(id, value).is_some() {
                     return Err(serde::de::Error::custom("duplicate resource ID"));
                 }
@@ -112,7 +181,7 @@ fn validate(rules: &Rules) -> Result<(), Error> {
     let mut paths = std::collections::BTreeSet::new();
     for (id, rule) in rules {
         let path = rule.path.to_str().ok_or(Error::InvalidProfile)?;
-        if id.trim().is_empty()
+        if !valid_id(id)
             || !rule.path.is_absolute()
             || path.contains('\0')
             || (path != "/" && path[1..].split('/').any(|p| matches!(p, "" | "." | "..")))
@@ -142,9 +211,6 @@ impl Profile {
     pub fn effective(&self) -> Result<Rules, Error> {
         version(&self.base)?;
         validate(&self.base.rules)?;
-        if self.device.0.trim().is_empty() {
-            return Err(Error::InvalidProfile);
-        }
         let mut rules = self.base.rules.clone();
         for (id, patch) in &self.overrides {
             if patch.path.is_none() && patch.selection.is_none() {
@@ -297,6 +363,8 @@ impl Review {
 
     /// In-memory compare and replace. A future durable caller must hold its own lock.
     pub fn apply(self, current: &mut Profile) -> Result<(), Error> {
+        // Path equality can ignore noncanonical syntax such as an embedded ".".
+        current.effective()?;
         if *current != self.original {
             return Err(Error::Stale);
         }
