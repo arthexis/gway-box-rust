@@ -71,3 +71,19 @@ jobs:
           set -eo pipefail
           cargo test --locked --lib copy_lab::supervised::transient_copy -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/copy-test.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/copy-test.log"
+      - name: Verify operational audit permissions with separate identities
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          harness=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -er 'select(.executable != null) | .executable')
+          parent=$(sudo -n mktemp -d /run/box-audit.XXXXXXXX)
+          trap 'sudo -n rm -rf -- "$parent"' EXIT
+          sudo -n chmod 0755 "$parent"
+          sudo -n env BOX_TEST_AUDIT_PARENT="$parent" \
+            BOX_TEST_READER_UID="$(id -u)" BOX_TEST_READER_GID="$(id -g)" \
+            BOX_TEST_OUTSIDER_UID="$(id -u nobody)" BOX_TEST_OUTSIDER_GID="$(id -g nobody)" \
+            "$harness" --ignored --exact supervisor::tests::audit_operating_group --nocapture |
+            tee "$RUNNER_TEMP/audit-test.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/audit-test.log"

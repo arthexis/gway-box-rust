@@ -216,3 +216,34 @@ even when the image has been taken out of its original path. Duplicate
 admission returns the original job and a worker cannot replay it. This
 test blocks creation of the pending record before rename. The supervisor's
 separate EIO tests cover failures at the later directory sync barriers.
+
+## Operational audit export
+
+An administrative caller can export an existing job with
+`Supervisor::export_audit`. Select the destination through installation
+configuration. Provision a directory owned by root and the existing
+authorized operating group with mode 2750 and no POSIX ACL overrides.
+Root-owned ancestors must exclude group and other writes. The group
+comes from the directory. Operator accounts retain their existing group
+membership. The private supervisor directory and its receipts stay 0700
+and 0600 respectively.
+
+The export includes the job ID, device, profile revision, admitted plan digest,
+media fingerprints, phase and cancellation state. It excludes request text
+and the full private manifest. Each report is canonical JSON with a SHA-256
+digest of the projection. Readers can use `AuditPlan::decode` to verify
+correlation and content. The digest detects accidental changes. File
+ownership and directory permissions establish the publisher boundary.
+
+The exporter resolves the directory without following symlinks, checks
+the destination entry, writes an exclusive temporary file with mode 0600,
+then sets mode 0640 and verifies ownership. It syncs the report, atomically
+renames it relative to the held directory and syncs that directory. A
+sync error propagates to the caller. After a rename, a failed directory
+sync can leave a visible export with uncertain durability. Retry the
+export by the same job ID using the supervisor record. Export never
+queues work or changes private job state.
+
+CI exercises permission checks with separate Unix identities on disposable
+runners. Installation and selection of the report directory remain the
+responsibility of the authorized administrative caller.
