@@ -110,6 +110,7 @@ fn close(adapter: &mut impl Adapter, target: &Target) -> Result<Closed, Failure>
 enum Fault {
     None,
     Operation(Stage),
+    Interrupted(Stage),
     ReplaceBeforeUnmount,
     ReattachBeforeConfirm,
     MountRemains,
@@ -140,6 +141,9 @@ impl Fixture {
         self.calls.push(stage);
         if self.fault == Fault::Operation(stage) {
             return Err(io::Error::from_raw_os_error(5));
+        }
+        if self.fault == Fault::Interrupted(stage) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())
     }
@@ -237,13 +241,15 @@ fn every_operation_error_stops_without_closure_evidence() {
 
 #[test]
 fn wrong_initial_identity_or_mount_topology_prevents_mutation() {
-    for case in 0..4 {
+    for case in 0..6 {
         let mut fixture = Fixture::new(&TARGET, Fault::None);
         match case {
             0 => fixture.state.medium = MediaFingerprint([9; 32]),
             1 => fixture.state.mounts.swap(0, 1),
             2 => fixture.state.attachment += 1,
-            _ => fixture.state.other_use = true,
+            3 => fixture.state.other_use = true,
+            4 => fixture.state.mounts[Root.index()] = None,
+            _ => fixture.state.mounts[Root.index()] = Some(TARGET.mounts[0]),
         }
         assert_eq!(close(&mut fixture, &TARGET).unwrap_err().stage, Inspect);
         assert_eq!(fixture.calls, [Inspect]);
@@ -264,4 +270,15 @@ fn replacement_and_unconfirmed_unmount_withhold_closure_evidence() {
             assert_eq!(fixture.state.mounts, TARGET.mounts.map(Some));
         }
     }
+}
+
+#[test]
+fn adapter_interruption_preserves_partial_unmount_for_reconciliation() {
+    let before_root = Unmount(Root);
+    let mut fixture = Fixture::new(&TARGET, Fault::Interrupted(before_root));
+    let failure = close(&mut fixture, &TARGET).unwrap_err();
+    assert_eq!(failure.stage, before_root);
+    assert_eq!(failure.error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fixture.calls, ORDER[..5]);
+    assert_eq!(fixture.state.mounts, [None, Some(TARGET.mounts[1])]);
 }

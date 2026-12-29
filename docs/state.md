@@ -277,3 +277,11 @@ with the existing supervisor writer. This increment exercises the
 adapter contract with simulated observations and operations. The P4b
 fixture separately covers durable receipt ordering and replay prevention.
 Hardware identity, real flush and unmount, and physical boot remain open.
+
+The lab also rejects missing or repeated mount identities at inspection.
+An interruption reported by the adapter before the root unmount leaves
+firmware detached and root attached. The routine returns the interrupted
+stage without claiming closure. A future worker must connect authorized
+cooperative cancellation and partial closure to the supervisor's receipt
+and reconciliation. An interrupted call does not establish how much of a
+real operation took effect.
