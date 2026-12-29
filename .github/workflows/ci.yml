@@ -113,3 +113,13 @@ jobs:
           for case in busy replace reuse; do
             grep -Fx "loop $case: Failed" "$RUNNER_TEMP/loop-close.log"
           done
+      - name: Measure pressure policies with live load on a disposable loop image
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=$(stat -Lc %i /proc/self/ns/mnt)
+          sudo -n env BOX_TEST_PARENT_MNT="$parent" \
+            unshare --mount --propagation private python3 -E -s \
+            tests/fixtures/pressure_vm.py target/release/gway-box |
+            tee "$RUNNER_TEMP/pressure-vm.jsonl"
