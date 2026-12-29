@@ -354,3 +354,56 @@ fn existing_source_aliases_at_the_destination_are_never_reused() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires Linux POSIX ACL support in TMPDIR"]
+fn named_acl_round_trip() {
+    fixture(|src, dst| {
+        write(src, "script");
+        // Linux posix_acl_xattr_header and entries, little-endian. Only
+        // the synthetic file receives an ACL. Keep group access distinct
+        // from the effective mask so mode bits alone cannot pass.
+        let probe = |path: &Path, operation: &str| {
+            let out = Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    r#"
+import os, struct, sys
+path, op = sys.argv[1:]
+key = "system.posix_acl_access"
+if op == "set":
+    undefined = 0xffffffff
+    entries = [(1,7,undefined), (2,4,os.getuid()), (4,0,undefined),
+               (16,4,undefined), (32,0,undefined)]
+    acl = struct.pack("<I",2) + b"".join(struct.pack("<HHI",*e) for e in entries)
+    os.setxattr(path,key,acl)
+sys.stdout.buffer.write(os.getxattr(path,key))
+"#,
+                ])
+                .arg(path)
+                .arg(operation)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let expected = probe(&src.join("script"), "set");
+        assert_eq!(expected.len(), 44);
+        copy(
+            src,
+            dst,
+            &profile(&[("/script", Include)]),
+            &[],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let script = dst.join("script");
+        assert_eq!(script.metadata().unwrap().mode() & 0o777, 0o740);
+        assert_eq!(probe(&script, "get"), expected);
+    });
+}

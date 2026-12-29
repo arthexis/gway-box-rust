@@ -36,6 +36,12 @@ jobs:
           persist-credentials: false
       - run: test "$(uname -m)" = "${{ matrix.arch }}"
       - run: cargo test --locked
+      - name: Check named POSIX ACL preservation as runner user
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib copy_lab::tests::named_acl_round_trip -- --ignored --exact | tee "$RUNNER_TEMP/acl-test.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/acl-test.log"
       - run: cargo build --release --locked
       - name: Rebuild from clean output and compare
         run: |
